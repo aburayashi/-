@@ -682,10 +682,10 @@ index 0000000..01f3acc
 +UIViewController *SGExternalDisplaySettingsPage(void);
 diff --git a/tweak/Sources/Shared/ExternalDisplay/ExternalDisplay.x b/tweak/Sources/Shared/ExternalDisplay/ExternalDisplay.x
 new file mode 100644
-index 0000000..0b198e6
+index 0000000..3388f87
 --- /dev/null
 +++ b/tweak/Sources/Shared/ExternalDisplay/ExternalDisplay.x
-@@ -0,0 +1,273 @@
+@@ -0,0 +1,282 @@
 +#import <UIKit/UIKit.h>
 +#import "Core/SGCore.h"
 +#import "Shared/Player/PlayerState.h"
@@ -882,6 +882,13 @@ index 0000000..0b198e6
 +
 +#pragma mark - window management
 +
++// Spotify ships without a scene manifest (UIApplicationDelegate lifecycle),
++// so the system never creates an external-display scene for it and mirroring
++// is all it gets. The UIScreen route below is the only way to put a window on
++// the display; its deprecation warnings are expected, not a mistake.
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++
 +static UIWindow *sg_window;
 +static SGExternalDisplayViewController *sg_controller;
 +static NSTimer *sg_timer;
@@ -959,6 +966,8 @@ index 0000000..0b198e6
 +        if (!sg_window && UIScreen.screens.count > 1) SGExternalShow(nil);
 +    }];
 +}
++
++#pragma clang diagnostic pop
 diff --git a/tweak/Sources/Shared/ExternalDisplay/ExternalDisplaySettings.m b/tweak/Sources/Shared/ExternalDisplay/ExternalDisplaySettings.m
 new file mode 100644
 index 0000000..30ef5af
