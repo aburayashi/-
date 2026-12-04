@@ -1,0 +1,57 @@
+name: Build Taurus tweak
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select newest Xcode
+        run: |
+          ls /Applications | grep -i xcode || true
+          sudo xcode-select -s "$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+
+      - name: Clone Taurus upstream and apply changes
+        run: |
+          git clone https://gitlab.com/taurustweak/taurus.git taurus
+          cd taurus
+          git log --oneline -1
+          git apply ../taurus-build/taurus-changes.patch
+          ls -la tweak/Sources/Shared/Flags/SGFlagList.m
+
+      - name: Install Theos and tools
+        run: |
+          git clone --recursive https://github.com/theos/theos.git "$HOME/theos"
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+          brew install make dpkg ldid
+
+      - name: Build tweak deb
+        run: |
+          export PATH="/opt/homebrew/opt/make/libexec/gnubin:$PATH"
+          env -u MAKELEVEL gmake -C taurus/tweak clean package
+          ls -la taurus/tweak/packages/
+
+      - name: Build Live Activity extension
+        run: |
+          cd taurus
+          bash scripts/build-extension.sh ../taurus-build/host-info.plist "$GITHUB_WORKSPACE/ext-out"
+          find "$GITHUB_WORKSPACE/ext-out" -maxdepth 3 | head -20
+
+      - name: Build Safari extension
+        run: |
+          cd taurus
+          bash scripts/build-safari-extension.sh ../taurus-build/host-info.plist "$GITHUB_WORKSPACE/safari-out"
+          find "$GITHUB_WORKSPACE/safari-out" -maxdepth 2 | head
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: taurus-pieces
+          path: |
+            taurus/tweak/packages/*.deb
+            ext-out/**
+            safari-out/**
