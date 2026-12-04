@@ -16,11 +16,16 @@
 //   connect a second scene for the same display session on re-enable.
 // - v0.3: an off/on "nudge" while a connection was pending made even the
 //   first attempt fail — pushing disabled mid-connect cancels it.
-// So the registration is enabled exactly once, at the first video, and
-// never disabled again while the app runs. The scene then lives for the
-// whole display session: it hosts the player's AVPlayerLayer while a
-// video is loaded and a standby view otherwise. Unplugging the display
-// ends the session; the next connection starts a fresh one.
+// So the registration, once enabled, is never disabled again by the
+// automation. The scene then lives for the whole display session: it
+// hosts the player's AVPlayerLayer while a video is loaded and a
+// standby view otherwise. Unplugging the display ends the session; the
+// next connection starts a fresh one.
+// - v0.5: on/off is the user's call, through a small floating "TV"
+//   toggle on the phone screen, persisted across launches. Off (the
+//   default) is completely stock behaviour. Turning it off is the one
+//   deliberate disable; if the scene does not come back when it is
+//   turned on again, re-plugging the display starts a fresh session.
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -34,7 +39,9 @@ static CGRect yt_homeFrame;
 static NSString *yt_homeGravity;
 static NSTimer *yt_watchTimer;
 static id yt_registration;         // UISceneAccessoryRegistration (iOS 27)
-static BOOL yt_enabled;            // the one-way switch has been flipped
+static BOOL yt_enabled;            // the registration's current enabled state
+static UIWindow *yt_buttonWindow;  // the floating toggle, on the phone
+static UIButton *yt_button;
 
 static void YTWatchTick(void);
 
@@ -215,15 +222,87 @@ static void YTTryRegisterAccessory(void) {
     if (!accessory) return;
     yt_registration = ((YTMsgSendId)objc_msgSend)(host, registerSel, accessory);
     if (yt_registration) {
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(yt_registration, @selector(setEnabled:), NO);
-        yt_enabled = NO;
+        BOOL on = [[NSUserDefaults standardUserDefaults] boolForKey:@"yt.externalDisplay.enabled"];
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(yt_registration, @selector(setEnabled:), on);
+        yt_enabled = on;
     }
 }
 
-static void YTEnableRegistrationOnce(void) {
-    if (!yt_registration || yt_enabled) return;
-    yt_enabled = YES;
-    ((void (*)(id, SEL, BOOL))objc_msgSend)(yt_registration, @selector(setEnabled:), YES);
+// The toggle's state, persisted in the app's defaults. Off is stock
+// behaviour; on arms the external scene.
+static BOOL YTPersistedOn(void) {
+    return [[NSUserDefaults standardUserDefaults] boolForKey:@"yt.externalDisplay.enabled"];
+}
+
+static void YTApplyPersistedState(void) {
+    if (!yt_registration) return;
+    BOOL on = YTPersistedOn();
+    if (yt_enabled == on) return;
+    yt_enabled = on;
+    ((void (*)(id, SEL, BOOL))objc_msgSend)(yt_registration, @selector(setEnabled:), on);
+    if (!on && yt_layer) YTRestoreLayer();
+}
+
+#pragma mark - floating toggle
+
+static void YTRefreshButton(void) {
+    if (!yt_button) return;
+    BOOL on = YTPersistedOn();
+    yt_button.backgroundColor = on ? [UIColor colorWithRed:0.90 green:0.12 blue:0.12 alpha:0.92]
+                                   : [UIColor colorWithWhite:0.10 alpha:0.62];
+}
+
+@interface YTButtonController : UIViewController
+@end
+
+@implementation YTButtonController
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = UIColor.clearColor;
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
+    button.frame = self.view.bounds;
+    button.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    button.layer.cornerRadius = 17;
+    button.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightBold];
+    [button setTitle:@"TV" forState:UIControlStateNormal];
+    [button setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    [button addTarget:self action:@selector(togglePressed) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:button];
+    yt_button = button;
+    YTRefreshButton();
+}
+
+- (void)togglePressed {
+    BOOL on = !YTPersistedOn();
+    [[NSUserDefaults standardUserDefaults] setBool:on forKey:@"yt.externalDisplay.enabled"];
+    YTApplyPersistedState();
+    YTRefreshButton();
+}
+
+@end
+
+static void YTEnsureButton(void) {
+    if (yt_buttonWindow) return;
+    UIWindowScene *mainScene = nil;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) continue;
+        UIWindowScene *windowScene = (UIWindowScene *)scene;
+        if (windowScene.screen == UIScreen.mainScreen) {
+            mainScene = windowScene;
+            break;
+        }
+    }
+    if (!mainScene) return;
+    CGRect screen = UIScreen.mainScreen.bounds;
+    CGRect frame = CGRectMake(CGRectGetWidth(screen) - 62, CGRectGetHeight(screen) * 0.58, 52, 34);
+    UIWindow *window = [[UIWindow alloc] initWithWindowScene:mainScene];
+    window.frame = frame;
+    window.windowLevel = UIWindowLevelNormal + 5;
+    window.backgroundColor = UIColor.clearColor;
+    window.rootViewController = [YTButtonController new];
+    window.hidden = NO;
+    yt_buttonWindow = window;
 }
 
 #pragma mark - watch
@@ -237,9 +316,11 @@ static void YTWatchTick(void) {
     AVPlayerLayer *layer = YTFindPlayerLayer();
 
     if (NSClassFromString(@"UISceneAccessory")) {
-        // iOS 27 route.
+        // iOS 27 route. The floating toggle decides; the scene only ever
+        // connects while it is on.
+        YTEnsureButton();
         YTTryRegisterAccessory();
-        if (layer) YTEnableRegistrationOnce();
+        YTApplyPersistedState();
         if (!yt_sceneHosted) return; // scene not connected (yet)
         if (!layer) {
             // Standby: hand the layer back so the phone shows the video
