@@ -125,7 +125,7 @@ return (nil, "URLまたは動画IDを入力してください")
 static func extractVideoID(from text: String) -> String? {
 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
 let idPattern = "[A-Za-z0-9_-]{11}"
-if trimmed.range(of: "^\(idPattern)$", options: .regularExpression)!= nil {
+if trimmed.range(of: "^\(idPattern)$", options: .regularExpression) != nil {
 return trimmed
 }
 let patterns = [
