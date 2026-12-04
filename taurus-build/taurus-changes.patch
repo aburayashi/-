@@ -682,10 +682,10 @@ index 0000000..01f3acc
 +UIViewController *SGExternalDisplaySettingsPage(void);
 diff --git a/tweak/Sources/Shared/ExternalDisplay/ExternalDisplay.x b/tweak/Sources/Shared/ExternalDisplay/ExternalDisplay.x
 new file mode 100644
-index 0000000..e41c1ac
+index 0000000..73dccc0
 --- /dev/null
 +++ b/tweak/Sources/Shared/ExternalDisplay/ExternalDisplay.x
-@@ -0,0 +1,412 @@
+@@ -0,0 +1,425 @@
 +#import <UIKit/UIKit.h>
 +#import <objc/message.h>
 +#import "Core/SGCore.h"
@@ -724,12 +724,25 @@ index 0000000..e41c1ac
 +}
 +
 +// The largest artwork URL the track's metadata offers, as in SGLastTrack.
++// The fields rarely hold a fetchable URL as-is: a value is an https URL, a
++// spotify:image: URI, or a bare i.scdn.co identifier, and only the first
++// form loads without conversion — returning the raw value left the
++// artwork blank on device.
 +static NSString *SGExternalArtworkURL(SPTPlayerTrack *track) {
 +    NSDictionary *metadata = track.metadata;
 +    if (![metadata isKindOfClass:NSDictionary.class]) return nil;
 +    for (NSString *field in @[@"image_xlarge_url", @"image_large_url", @"image_url", @"image_small_url"]) {
 +        id value = metadata[field];
-+        if ([value isKindOfClass:NSString.class] && [(NSString *)value length]) return value;
++        if (![value isKindOfClass:NSString.class] || ![(NSString *)value length]) continue;
++        NSString *v = value;
++        if ([v hasPrefix:@"https://"]) return v;
++        if ([v hasPrefix:@"spotify:image:"]) {
++            return [@"https://i.scdn.co/image/" stringByAppendingString:[v substringFromIndex:14]];
++        }
++        if (![v containsString:@":"] && ![v containsString:@"/"]) {
++            return [@"https://i.scdn.co/image/" stringByAppendingString:v];
++        }
++        return v;
 +    }
 +    return nil;
 +}
