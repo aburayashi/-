@@ -13,6 +13,11 @@ enum StageRequest {
         if case .url(_, let fill) = self { return fill }
         return false
     }
+
+    var isEmbed: Bool {
+        if case .html = self { return true }
+        return false
+    }
 }
 
 /// WKContentRuleList による広告・トラッカーブロック。
@@ -40,10 +45,21 @@ enum ContentBlocker {
     }
 }
 
+/// 再生状態 (リモコン側の表示更新用)。
+struct PlaybackState {
+    var paused: Bool
+    var currentTime: Double
+    var duration: Double
+    var rate: Double
+    var volume: Double
+    var muted: Bool
+}
+
 /// 外部モニター全面に WKWebView を表示するビューコントローラ。
 final class WebStageViewController: UIViewController {
 
     private var webView: WKWebView?
+    private var isEmbedPage = false
     private let placeholderLabel = UILabel()
 
     override func viewDidLoad() {
@@ -73,6 +89,7 @@ final class WebStageViewController: UIViewController {
     func present(_ request: StageRequest) {
         placeholderLabel.isHidden = true
         webView?.removeFromSuperview()
+        isEmbedPage = request.isEmbed
 
         let webView = makeWebView(fillVideo: request.fillVideo)
         view.addSubview(webView)
@@ -113,11 +130,31 @@ final class WebStageViewController: UIViewController {
         return webView
     }
 
+    // MARK: - JS 実行ヘルパー
+
+    private func eval(_ js: String, completion: ((Any?) -> Void)? = nil) {
+        webView?.evaluateJavaScript(js) { result, _ in
+            completion?(result)
+        }
+    }
+
+    /// 埋め込みモード用: 自作ページ内の window.__mbCmd 経由で
+    /// YouTube IFrame API にコマンド (postMessage) を送る。
+    private func embedCommand(_ function: String, argsJSON: String = "[]") {
+        let js = "if (window.__mbCmd) { window.__mbCmd('" + function + "', " + argsJSON + "); }"
+        eval(js)
+    }
+
     // MARK: - iPhone 側からの遠隔操作
 
-    /// ページ内の <video> を直接叩いて再生/一時停止する。
-    /// 埋め込みモード (iframe 内) には別オリジン制約で届かない。
     func togglePlayPause() {
+        if isEmbedPage {
+            fetchState { [weak self] state in
+                guard let self, let state else { return }
+                self.embedCommand(state.paused ? "playVideo" : "pauseVideo")
+            }
+            return
+        }
         let js = """
         (function () {
           var v = document.querySelector('video');
@@ -126,10 +163,150 @@ final class WebStageViewController: UIViewController {
           return v.paused ? 'paused' : 'playing';
         })();
         """
-        webView?.evaluateJavaScript(js, completionHandler: nil)
+        eval(js)
+    }
+
+    /// 明示的に再生する (画質変更で再読み込みした後の再開用)。
+    func play() {
+        if isEmbedPage {
+            embedCommand("playVideo")
+            return
+        }
+        eval("(function () { var v = document.querySelector('video'); if (v) { v.play(); } })();")
+    }
+
+    func seekBy(_ seconds: Double) {
+        if isEmbedPage {
+            fetchState { [weak self] state in
+                guard let self, let state else { return }
+                let target = max(0, state.currentTime + seconds)
+                self.embedCommand("seekTo", argsJSON: "[" + String(target) + ", true]")
+            }
+            return
+        }
+        let js = "(function () { var v = document.querySelector('video'); if (v) { v.currentTime = Math.max(0, v.currentTime + (" + String(seconds) + ")); } })();"
+        eval(js)
+    }
+
+    func seek(to seconds: Double) {
+        if isEmbedPage {
+            embedCommand("seekTo", argsJSON: "[" + String(seconds) + ", true]")
+            return
+        }
+        let js = "(function () { var v = document.querySelector('video'); if (v) { v.currentTime = " + String(seconds) + "; } })();"
+        eval(js)
+    }
+
+    func setRate(_ rate: Double) {
+        if isEmbedPage {
+            embedCommand("setPlaybackRate", argsJSON: "[" + String(rate) + "]")
+            return
+        }
+        let js = "(function () { var v = document.querySelector('video'); if (v) { v.playbackRate = " + String(rate) + "; v.defaultPlaybackRate = " + String(rate) + "; } })();"
+        eval(js)
+    }
+
+    func setVolume(_ volume: Double) {
+        let clamped = min(1.0, max(0.0, volume))
+        if isEmbedPage {
+            embedCommand("setVolume", argsJSON: "[" + String(Int(clamped * 100)) + "]")
+            return
+        }
+        let js = "(function () { var v = document.querySelector('video'); if (v) { v.volume = " + String(clamped) + "; if (v.volume > 0) { v.muted = false; } } })();"
+        eval(js)
+    }
+
+    func toggleMute() {
+        if isEmbedPage {
+            fetchState { [weak self] state in
+                guard let self, let state else { return }
+                self.embedCommand(state.muted ? "unMute" : "mute")
+            }
+            return
+        }
+        let js = "(function () { var v = document.querySelector('video'); if (v) { v.muted = !v.muted; } })();"
+        eval(js)
+    }
+
+    /// 埋め込みモードの画質指定 (YouTube 側の都合で必ずしも反映されない)。
+    func setEmbedQuality(_ quality: String) {
+        embedCommand("setPlaybackQuality", argsJSON: "['" + quality + "']")
+    }
+
+    /// 外枠の出方を切り替える。cover = 外枠なし (わずかに切り取る)、
+    /// contain = 動画の比率そのまま (外枠が出る場合がある)。
+    func setFit(cover: Bool) {
+        let js = "window.__mbFit = '" + (cover ? "cover" : "contain") + "'; if (window.__mbApplyFit) { window.__mbApplyFit(); }"
+        eval(js)
+    }
+
+    /// 拡大スクリプトを再適用する (プレーヤーが差し替わったとき用)。
+    func refit() {
+        eval("if (window.__mbApplyFit) { window.__mbApplyFit(); }")
+    }
+
+    /// 現在の URL (Invidious の画質変更で URL を組み直すために使う)。
+    var currentURL: URL? {
+        return webView?.url
+    }
+
+    func load(_ url: URL) {
+        webView?.load(URLRequest(url: url))
     }
 
     func reloadWebView() {
         webView?.reload()
+    }
+
+    // MARK: - 状態取得
+
+    /// <video> 直読み、または埋め込みモードでは自作ページが蓄えた
+    /// window.__mbYT (IFrame API の infoDelivery 由来) から状態を返す。
+    func fetchState(completion: @escaping (PlaybackState?) -> Void) {
+        let js = """
+        (function () {
+          var v = document.querySelector('video');
+          if (v) {
+            return JSON.stringify({
+              paused: v.paused,
+              t: v.currentTime || 0,
+              d: isFinite(v.duration) ? v.duration : 0,
+              rate: v.playbackRate || 1,
+              vol: v.volume,
+              muted: v.muted
+            });
+          }
+          if (window.__mbYT) {
+            var y = window.__mbYT;
+            return JSON.stringify({
+              paused: y.state !== 1,
+              t: y.t || 0,
+              d: y.d || 0,
+              rate: y.rate || 1,
+              vol: (y.vol || 0) / 100,
+              muted: !!y.muted
+            });
+          }
+          return 'null';
+        })();
+        """
+        eval(js) { result in
+            guard let text = result as? String,
+                  let data = text.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data),
+                  let dict = obj as? [String: Any] else {
+                completion(nil)
+                return
+            }
+            let state = PlaybackState(
+                paused: dict["paused"] as? Bool ?? true,
+                currentTime: dict["t"] as? Double ?? 0,
+                duration: dict["d"] as? Double ?? 0,
+                rate: dict["rate"] as? Double ?? 1,
+                volume: dict["vol"] as? Double ?? 1,
+                muted: dict["muted"] as? Bool ?? false
+            )
+            completion(state)
+        }
     }
 }
