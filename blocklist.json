@@ -1,0 +1,1 @@
+[{"action":{"type":"block"},"trigger":{"if-domain":["*doubleclick.net","*googlesyndication.com","*googleadservices.com","*adservice.google.com","*google-analytics.com","*googletagmanager.com","*pagead2.googlesyndication.com","*amazon-adsystem.com","*scorecardresearch.com","*moatads.com"],"url-filter":".*"}}]
