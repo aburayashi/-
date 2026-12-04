@@ -7,14 +7,20 @@
 // The app has no second-screen output over HDMI/USB-C, and on iOS 27 the
 // system only hands an app the external-display scene after it registers
 // a scene accessory — a window parked on the mirrored UIScreen never
-// composites (proven on device with the Taurus build of this idea). So:
-// register a UISceneAccessory whose configuration names the scene
-// delegate below, keep the registration disabled while browsing (the
-// monitor keeps mirroring), and enable it while a video is loaded. When
-// the system connects the external scene, the delegate hosts a black
-// view there and the player's AVPlayerLayer is re-hosted into it,
-// full-screen. Controls stay on the phone. The UIScreen window remains
-// as a fallback for systems without the accessory API.
+// composites (proven on device with the Taurus build of this idea).
+//
+// On-device lessons that shape this version:
+// - v0.2: the first video connected the scene and played full-screen;
+//   every later attempt stayed on mirroring. Disabling the registration
+//   when a video ended tore the scene down, and the system did not
+//   connect a second scene for the same display session on re-enable.
+// - v0.3: an off/on "nudge" while a connection was pending made even the
+//   first attempt fail — pushing disabled mid-connect cancels it.
+// So the registration is enabled exactly once, at the first video, and
+// never disabled again while the app runs. The scene then lives for the
+// whole display session: it hosts the player's AVPlayerLayer while a
+// video is loaded and a standby view otherwise. Unplugging the display
+// ends the session; the next connection starts a fresh one.
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -28,10 +34,7 @@ static CGRect yt_homeFrame;
 static NSString *yt_homeGravity;
 static NSTimer *yt_watchTimer;
 static id yt_registration;         // UISceneAccessoryRegistration (iOS 27)
-static BOOL yt_wantDisplay;        // last enabled state pushed to it
-static int yt_missingTicks;        // consecutive ticks with no video loaded
-static int yt_waitingTicks;        // ticks enabled but the scene has not connected
-static BOOL yt_nudgePending;       // a re-enable nudge is half done
+static BOOL yt_enabled;            // the one-way switch has been flipped
 
 static void YTWatchTick(void);
 
@@ -126,6 +129,24 @@ static void YTShowOnScreen(UIScreen *screen) {
 
 #pragma mark - iOS 27 scene accessory
 
+// The scene's root view controller: black, with a dim standby label the
+// hosted video layer covers while a video is up.
+static UIViewController *YTStandbyController(void) {
+    UIViewController *vc = [UIViewController new];
+    vc.view.backgroundColor = UIColor.blackColor;
+    UILabel *label = [UILabel new];
+    label.text = @"YouTube";
+    label.textColor = [UIColor colorWithWhite:0.35 alpha:1.0];
+    label.font = [UIFont systemFontOfSize:28 weight:UIFontWeightSemibold];
+    label.translatesAutoresizingMaskIntoConstraints = NO;
+    [vc.view addSubview:label];
+    [NSLayoutConstraint activateConstraints:@[
+        [label.centerXAnchor constraintEqualToAnchor:vc.view.centerXAnchor],
+        [label.centerYAnchor constraintEqualToAnchor:vc.view.centerYAnchor],
+    ]];
+    return vc;
+}
+
 @interface YTExternalDisplaySceneDelegate : NSObject <UIWindowSceneDelegate>
 @property (nonatomic, strong) UIWindow *window;
 @end
@@ -136,8 +157,7 @@ static void YTShowOnScreen(UIScreen *screen) {
       options:(UISceneConnectionOptions *)connectionOptions {
     if (![scene isKindOfClass:UIWindowScene.class]) return;
     UIWindowScene *windowScene = (UIWindowScene *)scene;
-    UIViewController *vc = [UIViewController new];
-    vc.view.backgroundColor = UIColor.blackColor;
+    UIViewController *vc = YTStandbyController();
     UIWindow *window = [[UIWindow alloc] initWithWindowScene:windowScene];
     window.frame = windowScene.screen.bounds;
     window.rootViewController = vc;
@@ -165,8 +185,8 @@ static void YTShowOnScreen(UIScreen *screen) {
 
 // Register the accessory on a view controller in the main interface (the
 // root view controller is presented for the app's whole life). Starts
-// disabled: the system connects the external scene only while a video is
-// loaded, so browsing keeps mirroring.
+// disabled so browsing keeps mirroring until the first video; from then
+// on it stays enabled (see the note at the top).
 static void YTTryRegisterAccessory(void) {
     if (yt_registration) return;
     Class accessoryClass = NSClassFromString(@"UISceneAccessory");
@@ -196,19 +216,14 @@ static void YTTryRegisterAccessory(void) {
     yt_registration = ((YTMsgSendId)objc_msgSend)(host, registerSel, accessory);
     if (yt_registration) {
         ((void (*)(id, SEL, BOOL))objc_msgSend)(yt_registration, @selector(setEnabled:), NO);
-        yt_wantDisplay = NO;
+        yt_enabled = NO;
     }
 }
 
-static void YTPushEnabled(BOOL enabled) {
-    if (!yt_registration) return;
-    yt_wantDisplay = enabled;
-    ((void (*)(id, SEL, BOOL))objc_msgSend)(yt_registration, @selector(setEnabled:), enabled);
-}
-
-static void YTSetRegistrationEnabled(BOOL enabled) {
-    if (!yt_registration || yt_wantDisplay == enabled) return;
-    YTPushEnabled(enabled);
+static void YTEnableRegistrationOnce(void) {
+    if (!yt_registration || yt_enabled) return;
+    yt_enabled = YES;
+    ((void (*)(id, SEL, BOOL))objc_msgSend)(yt_registration, @selector(setEnabled:), YES);
 }
 
 #pragma mark - watch
@@ -216,52 +231,28 @@ static void YTSetRegistrationEnabled(BOOL enabled) {
 static void YTWatchTick(void) {
     UIScreen *external = YTExternalScreen();
     if (!external) {
-        yt_missingTicks = 0;
-        yt_waitingTicks = 0;
-        yt_nudgePending = NO;
-        YTSetRegistrationEnabled(NO);
         if (yt_window && !yt_sceneHosted) YTClearWindow();
         return;
     }
     AVPlayerLayer *layer = YTFindPlayerLayer();
 
     if (NSClassFromString(@"UISceneAccessory")) {
-        // iOS 27 route: the registration's enabled state is the switch.
+        // iOS 27 route.
         YTTryRegisterAccessory();
-        if (layer) {
-            yt_missingTicks = 0;
-            YTSetRegistrationEnabled(YES);
-            if (!yt_sceneHosted) {
-                // Enabled but the scene is not coming up. After a scene
-                // has been torn down once, the system can leave a re-enable
-                // unanswered; nudge it with an off/on cycle, spread over
-                // two ticks so the off actually lands.
-                if (yt_nudgePending) {
-                    YTPushEnabled(YES);
-                    yt_nudgePending = NO;
-                    yt_waitingTicks = 0;
-                } else if (++yt_waitingTicks > 5) {
-                    YTPushEnabled(NO);
-                    yt_nudgePending = YES;
-                }
-                return;
-            }
-            yt_waitingTicks = 0;
-            if (yt_layer == layer) {
-                yt_layer.frame = yt_hostView.bounds;
-                return;
-            }
-            YTRestoreLayer();
-            YTHostLayer(layer);
+        if (layer) YTEnableRegistrationOnce();
+        if (!yt_sceneHosted) return; // scene not connected (yet)
+        if (!layer) {
+            // Standby: hand the layer back so the phone shows the video
+            // again (miniplayer etc.) and the monitor idles.
+            if (yt_layer) YTRestoreLayer();
             return;
         }
-        // No video right now. Between videos, in ad transitions, and while
-        // a new player layer is still spinning up, the scan comes back
-        // empty for a tick or two — tearing the scene down on the first
-        // empty tick is what killed every attempt after the first success.
-        // Only disable once the gap is clearly real.
-        yt_waitingTicks = 0;
-        if (++yt_missingTicks >= 3) YTSetRegistrationEnabled(NO);
+        if (yt_layer == layer) {
+            yt_layer.frame = yt_hostView.bounds;
+            return;
+        }
+        YTRestoreLayer();
+        YTHostLayer(layer);
         return;
     }
 
