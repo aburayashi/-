@@ -202,12 +202,22 @@ static void YTTryRegisterAccessory(void) {
     SEL factorySel = NSSelectorFromString(@"externalNonInteractiveSceneAccessoryWithConfiguration:");
     if (![accessoryClass respondsToSelector:factorySel]) return;
 
+    // The host must be a view controller in the app's own main interface.
+    // Never the tweak's own button window (a 52x34 floating window is not
+    // "presented" in any sense the system honours), and prefer the biggest
+    // main-screen window when the key window has no root yet.
     UIViewController *host = UIApplication.sharedApplication.keyWindow.rootViewController;
-    if (!host) {
+    if (!host || [host isKindOfClass:NSClassFromString(@"YTButtonController")]) {
+        host = nil;
+        CGFloat bestArea = 0;
         for (UIWindow *window in UIApplication.sharedApplication.windows) {
-            if (window.rootViewController) {
+            if (window == yt_buttonWindow) continue;
+            if (window.screen && window.screen != UIScreen.mainScreen) continue;
+            if (!window.rootViewController) continue;
+            CGFloat area = CGRectGetWidth(window.bounds) * CGRectGetHeight(window.bounds);
+            if (area > bestArea) {
+                bestArea = area;
                 host = window.rootViewController;
-                break;
             }
         }
     }
@@ -308,6 +318,9 @@ static void YTEnsureButton(void) {
 #pragma mark - watch
 
 static void YTWatchTick(void) {
+    // The toggle must exist whether or not a display is attached, so the
+    // user can arm it before plugging anything in.
+    YTEnsureButton();
     UIScreen *external = YTExternalScreen();
     if (!external) {
         if (yt_window && !yt_sceneHosted) YTClearWindow();
@@ -318,7 +331,6 @@ static void YTWatchTick(void) {
     if (NSClassFromString(@"UISceneAccessory")) {
         // iOS 27 route. The floating toggle decides; the scene only ever
         // connects while it is on.
-        YTEnsureButton();
         YTTryRegisterAccessory();
         YTApplyPersistedState();
         if (!yt_sceneHosted) return; // scene not connected (yet)
