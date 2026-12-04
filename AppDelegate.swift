@@ -24,7 +24,7 @@ return true
 func application(_ application: UIApplication,
 configurationForConnecting connectingSceneSession: UISceneSession,
 options: UIScene.ConnectionOptions) -> UISceneConfiguration {
-if connectingSceneSession.role ==.windowExternalDisplay {
+if connectingSceneSession.role == .windowExternalDisplay {
 let config = UISceneConfiguration(name: "External", sessionRole: connectingSceneSession.role)
 config.delegateClass = ExternalSceneDelegate.self
 return config
