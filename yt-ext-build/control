@@ -1,6 +1,6 @@
 Package: com.aburayashi.youtubeexternaldisplay
 Name: YouTubeExternalDisplay
-Version: 0.2.0
+Version: 0.3.0
 Architecture: iphoneos-arm
 Description: Full-screen video on a wired external display for the YouTube app.
 Maintainer: aburayashi
