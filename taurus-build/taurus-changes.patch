@@ -682,11 +682,12 @@ index 0000000..01f3acc
 +UIViewController *SGExternalDisplaySettingsPage(void);
 diff --git a/tweak/Sources/Shared/ExternalDisplay/ExternalDisplay.x b/tweak/Sources/Shared/ExternalDisplay/ExternalDisplay.x
 new file mode 100644
-index 0000000..52360da
+index 0000000..e41c1ac
 --- /dev/null
 +++ b/tweak/Sources/Shared/ExternalDisplay/ExternalDisplay.x
-@@ -0,0 +1,318 @@
+@@ -0,0 +1,412 @@
 +#import <UIKit/UIKit.h>
++#import <objc/message.h>
 +#import "Core/SGCore.h"
 +#import "Shared/Player/PlayerState.h"
 +#import "ExternalDisplay.h"
@@ -882,16 +883,112 @@ index 0000000..52360da
 +
 +#pragma mark - window management
 +
-+// Spotify ships without a scene manifest (UIApplicationDelegate lifecycle),
-+// so the system never creates an external-display scene for it and mirroring
-+// is all it gets. The UIScreen route below is the only way to put a window on
-+// the display; its deprecation warnings are expected, not a mistake.
++// Spotify 9.1.90 is built with the iOS 27 SDK and ships without a scene
++// manifest. Since iOS 27 the system hands an app the external-display scene
++// (role windowExternalDisplayNonInteractive) only after the app registers a
++// scene accessory, and a window parked on the mirrored UIScreen never
++// composites — v1/v2 of this feature proved that on device: the settings
++// row showed, the monitor kept mirroring. So the primary route below is
++// the iOS 27 one: register a UISceneAccessory on the root view controller
++// naming a scene delegate class from this tweak; when the system connects
++// the external scene, that delegate hosts the now playing screen in it.
++// The UIScreen window stays as a fallback for hosts that offer a screen
++// without a scene. The deprecation warnings on that route are expected.
 +#pragma clang diagnostic push
 +#pragma clang diagnostic ignored "-Wdeprecated-declarations"
 +
-+static UIWindow *sg_window;
++static UIWindow *sg_window;       // fallback window on the UIScreen
++static UIWindow *sg_sceneWindow;  // window in the system's external scene
 +static SGExternalDisplayViewController *sg_controller;
 +static NSTimer *sg_timer;
++static id sg_accessoryRegistration;
++
++static SGExternalDisplayViewController *SGSharedController(void) {
++    if (!sg_controller) sg_controller = [SGExternalDisplayViewController new];
++    return sg_controller;
++}
++
++// Progress only moves between state reports; tick it along while either
++// external window is up.
++static void SGExternalTimerSync(void) {
++    if (sg_window || sg_sceneWindow) {
++        if (sg_timer) return;
++        sg_timer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer) {
++            [sg_controller refresh];
++        }];
++    } else {
++        [sg_timer invalidate];
++        sg_timer = nil;
++    }
++}
++
++@interface SGExternalDisplaySceneDelegate : NSObject <UIWindowSceneDelegate>
++@property (nonatomic, strong) UIWindow *window;
++@end
++
++@implementation SGExternalDisplaySceneDelegate
++
++- (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session
++      options:(UISceneConnectionOptions *)connectionOptions {
++    if (![scene isKindOfClass:UIWindowScene.class]) return;
++    UIWindowScene *windowScene = (UIWindowScene *)scene;
++    UIWindow *window = [[UIWindow alloc] initWithWindowScene:windowScene];
++    window.frame = windowScene.screen.bounds;
++    window.rootViewController = SGSharedController();
++    window.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
++    window.hidden = NO;
++    self.window = window;
++    sg_sceneWindow = window;
++    SGExternalTimerSync();
++    SGLog(@"external display: scene connected on %@", windowScene.screen);
++}
++
++- (void)sceneDidDisconnect:(UIScene *)scene {
++    self.window.hidden = YES;
++    self.window = nil;
++    sg_sceneWindow = nil;
++    SGExternalTimerSync();
++    SGLog(@"external display: scene disconnected");
++}
++
++@end
++
++// iOS 27 gate: without a registered scene accessory the system never
++// connects the external-display scene at all. The classes are iOS 27 only
++// and the build SDK may predate them, so everything goes through the
++// runtime. Registration lives on a view controller in the main interface;
++// the root view controller is presented for the app's whole life.
++static void SGExternalTryRegisterAccessory(void) {
++    if (sg_accessoryRegistration) return;
++    Class accessoryClass = NSClassFromString(@"UISceneAccessory");
++    if (!accessoryClass) return;
++    SEL registerSel = NSSelectorFromString(@"registerSceneAccessory:");
++    SEL factorySel = NSSelectorFromString(@"externalNonInteractiveSceneAccessoryWithConfiguration:");
++    if (![accessoryClass respondsToSelector:factorySel]) return;
++
++    UIViewController *host = UIApplication.sharedApplication.keyWindow.rootViewController;
++    if (!host) {
++        for (UIWindow *window in UIApplication.sharedApplication.windows) {
++            if (window.rootViewController) {
++                host = window.rootViewController;
++                break;
++            }
++        }
++    }
++    if (!host || ![host respondsToSelector:registerSel]) return;
++
++    UISceneConfiguration *config = [UISceneConfiguration
++        configurationWithName:nil
++                  sessionRole:UIWindowSceneSessionRoleExternalDisplayNonInteractive];
++    config.delegateClass = SGExternalDisplaySceneDelegate.class;
++    typedef id (*SGMsgSendId)(id, SEL, id);
++    id accessory = ((SGMsgSendId)objc_msgSend)(accessoryClass, factorySel, config);
++    if (!accessory) return;
++    sg_accessoryRegistration = ((SGMsgSendId)objc_msgSend)(host, registerSel, accessory);
++    if (sg_accessoryRegistration) {
++        SGLog(@"external display: registered scene accessory on %@", host.class);
++    }
++}
 +
 +// The scene the system made for the display, if Spotify's scene setup has one.
 +static UIWindowScene *SGExternalScene(void) {
@@ -904,11 +1001,9 @@ index 0000000..52360da
 +}
 +
 +static void SGExternalHide(void) {
-+    [sg_timer invalidate];
-+    sg_timer = nil;
 +    sg_window.hidden = YES;
 +    sg_window = nil;
-+    sg_controller = nil;
++    SGExternalTimerSync();
 +}
 +
 +// The first screen that is not the phone's own. Do not trust the order of
@@ -921,29 +1016,25 @@ index 0000000..52360da
 +}
 +
 +static void SGExternalShow(UIScreen *screen) {
-+    if (sg_window) return;
++    if (sg_window || sg_sceneWindow) return;
 +    if (!screen) screen = SGExternalScreen();
 +    if (!screen || screen == UIScreen.mainScreen) return;
 +
-+    sg_controller = [SGExternalDisplayViewController new];
 +    UIWindowScene *scene = SGExternalScene();
 +    UIWindow *window = scene ? [[UIWindow alloc] initWithWindowScene:scene]
 +                             : [[UIWindow alloc] initWithFrame:screen.bounds];
 +    if (!scene) window.screen = screen;
 +    window.frame = screen.bounds;
-+    window.rootViewController = sg_controller;
++    window.rootViewController = SGSharedController();
 +    window.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
 +    // Not makeKeyAndVisible: the phone keeps its key window.
 +    window.hidden = NO;
 +    // A scene-less window can land back on the main screen when first shown;
 +    // pin it to the display again once it is visible.
 +    if (!scene && window.screen != screen) window.screen = screen;
-+    sg_window = window;
-+
-+    // Progress only moves between state reports; tick it along.
-+    sg_timer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer) {
-+        [sg_controller refresh];
-+    }];
++    if (scene) sg_sceneWindow = window;
++    else sg_window = window;
++    SGExternalTimerSync();
 +    SGLog(@"external display: showing now playing on %@ (scene: %@, screens: %lu)",
 +          screen, scene ? @"yes" : @"no", (unsigned long)UIScreen.screens.count);
 +}
@@ -958,6 +1049,9 @@ index 0000000..52360da
 +        if (sg_window) SGExternalHide();
 +        return;
 +    }
++    // First the iOS 27 gate: until the accessory is registered the system
++    // will not connect the external scene, whatever the screens say.
++    SGExternalTryRegisterAccessory();
 +    UIScreen *external = SGExternalScreen();
 +    if (external && !sg_window) SGExternalShow(external);
 +    else if (!external && sg_window) SGExternalHide();
