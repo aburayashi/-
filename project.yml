@@ -1,0 +1,55 @@
+# XcodeGen 用プロジェクト定義 (フラット版: 全ファイルをリポジトリ直下に配置)。
+# 使い方: `xcodegen generate` で MonitorBrowser.xcodeproj が生成される。
+# GitHub Actions のワークフロー (.github/workflows/build.yml) が自動で実行する。
+name: MonitorBrowser
+
+options:
+  bundleIdPrefix: com.user
+
+targets:
+  MonitorBrowser:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - AppDelegate.swift
+      - SceneDelegate.swift
+      - RemoteViewController.swift
+      - ExternalDisplayManager.swift
+      - WebStageViewController.swift
+      - LaunchScreen.storyboard
+      - blocklist.json
+      - userscripts.js
+    info:
+      # Info.plist は XcodeGen が properties から生成する (物理ファイルは置かない)。
+      properties:
+        CFBundleDisplayName: MonitorBrowser
+        UILaunchStoryboardName: LaunchScreen
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        # 複数シーン有効化が外部ディスプレイ用シーンを受けるための必須設定。
+        # iPhone 側 = SceneDelegate / 外部モニター側 = ExternalSceneDelegate。
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: true
+          UISceneConfigurations:
+            UIWindowSceneSessionRoleApplication:
+              - UISceneConfigurationName: Default
+                UISceneDelegateClassName: $(PRODUCT_MODULE_NAME).SceneDelegate
+            UIWindowSceneSessionRoleExternalDisplay:
+              - UISceneConfigurationName: External
+                UISceneDelegateClassName: $(PRODUCT_MODULE_NAME).ExternalSceneDelegate
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.user.monitorbrowser
+        PRODUCT_NAME: MonitorBrowser
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1"
+        # 未署名ビルド (SideStore 側で署名し直す前提)。
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+        CODE_SIGNING_STYLE: Manual
