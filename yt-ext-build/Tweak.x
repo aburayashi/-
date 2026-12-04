@@ -38,8 +38,8 @@ static CALayer *yt_homeSuperlayer; // where that layer normally lives
 static CGRect yt_homeFrame;
 static NSString *yt_homeGravity;
 static NSTimer *yt_watchTimer;
-static id yt_registration;         // UISceneAccessoryRegistration (iOS 27)
-static BOOL yt_enabled;            // the registration's current enabled state
+static NSMutableArray *yt_registrations; // every UISceneAccessoryRegistration made
+static __weak UIViewController *yt_lastHost; // host of the newest registration
 static UIWindow *yt_buttonWindow;  // the floating toggle, on the phone
 static UIButton *yt_button;
 
@@ -190,25 +190,21 @@ static UIViewController *YTStandbyController(void) {
 
 @end
 
-// Register the accessory on a view controller in the main interface (the
-// root view controller is presented for the app's whole life). Starts
-// disabled so browsing keeps mirroring until the first video; from then
-// on it stays enabled (see the note at the top).
-static void YTTryRegisterAccessory(void) {
-    if (yt_registration) return;
-    Class accessoryClass = NSClassFromString(@"UISceneAccessory");
-    if (!accessoryClass) return;
-    SEL registerSel = NSSelectorFromString(@"registerSceneAccessory:");
-    SEL factorySel = NSSelectorFromString(@"externalNonInteractiveSceneAccessoryWithConfiguration:");
-    if (![accessoryClass respondsToSelector:factorySel]) return;
+// Registration plumbing. Everything iOS 27-only goes through the runtime;
+// the build SDK may predate the classes.
+static BOOL YTPersistedOn(void);
 
-    // The host must be a view controller in the app's own main interface.
-    // Never the tweak's own button window (a 52x34 floating window is not
-    // "presented" in any sense the system honours), and prefer the biggest
-    // main-screen window when the key window has no root yet.
-    UIViewController *host = UIApplication.sharedApplication.keyWindow.rootViewController;
-    if (!host || [host isKindOfClass:NSClassFromString(@"YTButtonController")]) {
-        host = nil;
+// A view controller in the app's own main interface to hang a
+// registration on: the topmost presented controller of the app's main
+// window. Never the tweak's own button window — a 52x34 floating window
+// is not "presented" in any sense the system honours. Apple's rule is
+// that the system presents the registration belonging to the topmost,
+// most recently presented view controller, so the registration has to
+// follow the interface as it changes.
+static UIViewController *YTBestHostController(void) {
+    UIWindow *bestWindow = UIApplication.sharedApplication.keyWindow;
+    if (!bestWindow || bestWindow == yt_buttonWindow || !bestWindow.rootViewController) {
+        bestWindow = nil;
         CGFloat bestArea = 0;
         for (UIWindow *window in UIApplication.sharedApplication.windows) {
             if (window == yt_buttonWindow) continue;
@@ -217,11 +213,22 @@ static void YTTryRegisterAccessory(void) {
             CGFloat area = CGRectGetWidth(window.bounds) * CGRectGetHeight(window.bounds);
             if (area > bestArea) {
                 bestArea = area;
-                host = window.rootViewController;
+                bestWindow = window;
             }
         }
     }
-    if (!host || ![host respondsToSelector:registerSel]) return;
+    UIViewController *host = bestWindow.rootViewController;
+    while (host.presentedViewController) host = host.presentedViewController;
+    return host;
+}
+
+static void YTRegisterOnHost(UIViewController *host) {
+    Class accessoryClass = NSClassFromString(@"UISceneAccessory");
+    if (!accessoryClass) return;
+    SEL registerSel = NSSelectorFromString(@"registerSceneAccessory:");
+    SEL factorySel = NSSelectorFromString(@"externalNonInteractiveSceneAccessoryWithConfiguration:");
+    if (![accessoryClass respondsToSelector:factorySel]) return;
+    if (![host respondsToSelector:registerSel]) return;
 
     UISceneConfiguration *config = [UISceneConfiguration
         configurationWithName:nil
@@ -230,27 +237,42 @@ static void YTTryRegisterAccessory(void) {
     typedef id (*YTMsgSendId)(id, SEL, id);
     id accessory = ((YTMsgSendId)objc_msgSend)(accessoryClass, factorySel, config);
     if (!accessory) return;
-    yt_registration = ((YTMsgSendId)objc_msgSend)(host, registerSel, accessory);
-    if (yt_registration) {
-        BOOL on = [[NSUserDefaults standardUserDefaults] boolForKey:@"yt.externalDisplay.enabled"];
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(yt_registration, @selector(setEnabled:), on);
-        yt_enabled = on;
+    id registration = ((YTMsgSendId)objc_msgSend)(host, registerSel, accessory);
+    if (!registration) return;
+    ((void (*)(id, SEL, BOOL))objc_msgSend)(registration, @selector(setEnabled:), YES);
+    if (!yt_registrations) yt_registrations = [NSMutableArray array];
+    [yt_registrations addObject:registration];
+    yt_lastHost = host;
+}
+
+// Registrations are per view controller and coexist; the system presents
+// the one on the topmost presented controller. So while the toggle is
+// on, the current topmost controller must carry an enabled registration:
+// register a fresh one whenever the top of the interface changes. (A
+// single registration made once, early — possibly on a transient or
+// background controller — is simply never presented; that is the likely
+// reason v0.5 turned red yet never connected.) While off, disable
+// everything made so far and forget it.
+static void YTReconcileRegistration(void) {
+    if (!YTPersistedOn()) {
+        if (yt_registrations.count) {
+            for (id registration in yt_registrations) {
+                ((void (*)(id, SEL, BOOL))objc_msgSend)(registration, @selector(setEnabled:), NO);
+            }
+            [yt_registrations removeAllObjects];
+            yt_lastHost = nil;
+            if (yt_layer) YTRestoreLayer();
+        }
+        return;
     }
+    UIViewController *host = YTBestHostController();
+    if (host && host != yt_lastHost) YTRegisterOnHost(host);
 }
 
 // The toggle's state, persisted in the app's defaults. Off is stock
 // behaviour; on arms the external scene.
 static BOOL YTPersistedOn(void) {
     return [[NSUserDefaults standardUserDefaults] boolForKey:@"yt.externalDisplay.enabled"];
-}
-
-static void YTApplyPersistedState(void) {
-    if (!yt_registration) return;
-    BOOL on = YTPersistedOn();
-    if (yt_enabled == on) return;
-    yt_enabled = on;
-    ((void (*)(id, SEL, BOOL))objc_msgSend)(yt_registration, @selector(setEnabled:), on);
-    if (!on && yt_layer) YTRestoreLayer();
 }
 
 #pragma mark - floating toggle
@@ -286,7 +308,7 @@ static void YTRefreshButton(void) {
 - (void)togglePressed {
     BOOL on = !YTPersistedOn();
     [[NSUserDefaults standardUserDefaults] setBool:on forKey:@"yt.externalDisplay.enabled"];
-    YTApplyPersistedState();
+    YTReconcileRegistration();
     YTRefreshButton();
 }
 
@@ -331,8 +353,7 @@ static void YTWatchTick(void) {
     if (NSClassFromString(@"UISceneAccessory")) {
         // iOS 27 route. The floating toggle decides; the scene only ever
         // connects while it is on.
-        YTTryRegisterAccessory();
-        YTApplyPersistedState();
+        YTReconcileRegistration();
         if (!yt_sceneHosted) return; // scene not connected (yet)
         if (!layer) {
             // Standby: hand the layer back so the phone shows the video
