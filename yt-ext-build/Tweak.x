@@ -36,6 +36,8 @@ static __weak UIViewController *yt_lastHost; // host of the newest registration
 static UIWindow *yt_buttonWindow;  // the floating toggle, on the phone
 static UIButton *yt_button;
 static int yt_sceneWaitTicks;      // ticks spent on, with video, without a scene
+static NSUInteger yt_diagScreens;  // UIScreen.screens.count, last tick
+static NSUInteger yt_diagPlayable; // layers with an item loaded, last tick
 
 static void YTWatchTick(void);
 
@@ -48,24 +50,30 @@ static UIScreen *YTExternalScreen(void) {
 
 #pragma mark - player layer hunting
 
-// Collect every AVPlayerLayer that has an item loaded, then pick the best
-// candidate: a playing one beats a paused one, and the bigger on-screen
-// area wins ties (the main player beats feed previews and the miniplayer).
+// Collect every AVPlayerLayer backed by a player, then pick the best
+// playable candidate (one with an item loaded): a playing one beats a
+// paused one, and the bigger on-screen area wins ties (the main player
+// beats feed previews and the miniplayer).
 static void YTCollectLayers(UIView *view, NSMutableArray<AVPlayerLayer *> *out) {
     if ([view.layer isKindOfClass:AVPlayerLayer.class]) {
         AVPlayerLayer *layer = (AVPlayerLayer *)view.layer;
-        if (layer.player && layer.player.currentItem) [out addObject:layer];
+        if (layer.player) [out addObject:layer];
     }
     for (UIView *sub in view.subviews) YTCollectLayers(sub, out);
 }
 
 static AVPlayerLayer *YTFindPlayerLayer(void) {
-    NSMutableArray<AVPlayerLayer *> *candidates = [NSMutableArray array];
+    NSMutableArray<AVPlayerLayer *> *all = [NSMutableArray array];
     for (UIWindow *window in UIApplication.sharedApplication.windows) {
         if (window == yt_window) continue;
         if (window.screen && window.screen != UIScreen.mainScreen) continue;
-        YTCollectLayers(window, candidates);
+        YTCollectLayers(window, all);
     }
+    NSMutableArray<AVPlayerLayer *> *candidates = [NSMutableArray array];
+    for (AVPlayerLayer *layer in all) {
+        if (layer.player.currentItem) [candidates addObject:layer];
+    }
+    yt_diagPlayable = candidates.count;
     AVPlayerLayer *best = nil;
     double bestScore = -1;
     for (AVPlayerLayer *layer in candidates) {
@@ -273,15 +281,20 @@ static void YTUpdateButton(void) {
     if (!YTPersistedOn()) {
         yt_button.backgroundColor = [UIColor colorWithWhite:0.10 alpha:0.62];
         [yt_button setTitle:@"TV" forState:UIControlStateNormal];
-    } else if (yt_layer) {
+        return;
+    }
+    // While on, the title is a live diagnostic: screens seen / playable
+    // video layers found. "1/0" while a video plays means the hunt or
+    // the screen list is where the chain breaks.
+    NSString *title = [NSString stringWithFormat:@"%lu/%lu",
+                       (unsigned long)yt_diagScreens, (unsigned long)yt_diagPlayable];
+    [yt_button setTitle:title forState:UIControlStateNormal];
+    if (yt_layer) {
         yt_button.backgroundColor = [UIColor colorWithRed:0.10 green:0.65 blue:0.20 alpha:0.92];
-        [yt_button setTitle:@"TV" forState:UIControlStateNormal];
     } else if (yt_sceneHosted) {
         yt_button.backgroundColor = [UIColor colorWithRed:0.95 green:0.55 blue:0.10 alpha:0.92];
-        [yt_button setTitle:@"TV" forState:UIControlStateNormal];
     } else {
         yt_button.backgroundColor = [UIColor colorWithRed:0.90 green:0.12 blue:0.12 alpha:0.92];
-        [yt_button setTitle:@"TV" forState:UIControlStateNormal];
     }
 }
 
@@ -343,14 +356,12 @@ static void YTEnsureButton(void) {
 
 static void YTWatchTickBody(void) {
     YTEnsureButton();
+    yt_diagScreens = UIScreen.screens.count;
     UIScreen *external = YTExternalScreen();
-    if (!external) {
-        yt_sceneWaitTicks = 0;
-        if (yt_window && !yt_sceneHosted) YTClearWindow();
-        return;
-    }
+    if (!external && yt_window && !yt_sceneHosted) YTClearWindow();
     if (!YTPersistedOn()) {
         YTReconcileRegistration();
+        yt_diagPlayable = 0;
         return;
     }
     YTReconcileRegistration();
@@ -390,7 +401,7 @@ static void YTWatchTickBody(void) {
         YTHostLayer(layer);
         return;
     }
-    if (++yt_sceneWaitTicks >= 3) {
+    if (++yt_sceneWaitTicks >= 3 && external) {
         YTShowOnScreen(external);
         YTHostLayer(layer);
     }
