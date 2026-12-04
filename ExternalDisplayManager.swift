@@ -24,7 +24,7 @@ private var pending: StageRequest?
 /// ステータス文字列が変わったら iPhone 側 UI に通知する。
 var statusHandler: ((String) -> Void)?
 
-var isDisplayConnected: Bool { stage!= nil}
+var isDisplayConnected: Bool { stage != nil}
 
 // MARK: - ステージの接続 / 切断 (ExternalSceneDelegate から呼ばれる)
 
@@ -49,7 +49,7 @@ report("外部モニター: 未接続")
 func show(mode: PlaybackMode, input: String, instance: String) {
 let (request, error) = Self.buildRequest(mode: mode, input: input, instance: instance)
 guard let request else {
-report(error?? "入力が不正です")
+report(error ?? "入力が不正です")
 return
 }
 if let stage {
@@ -82,13 +82,13 @@ self?.statusHandler?(text)
 static func buildRequest(mode: PlaybackMode, input: String, instance: String)
 -> (request: StageRequest?, error: String?)
 {
-let text = input.trimmingCharacters(in:.whitespacesAndNewlines)
-var base = instance.trimmingCharacters(in:.whitespacesAndNewlines)
+let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+var base = instance.trimmingCharacters(in: .whitespacesAndNewlines)
 if base.hasSuffix("/") { base = String(base.dropLast())}
 if base.isEmpty { base = "https://invidious.tiekoetter.com"}
 
 switch mode {
-case.invidious:
+case .invidious:
 // すでに Invidious の watch URL が貼られた場合はそのまま使う。
 if text.contains("/watch?v="), let url = URL(string: text) {
 return (.url(url, fillVideo: true), nil)
@@ -98,19 +98,19 @@ let url = URL(string: "\(base)/watch?v=\(id)") {
 return (.url(url, fillVideo: true), nil)
 }
 // それ以外の URL はそのまま開く (動画拡大スクリプトは効かせる)。
-if let url = URL(string: text), url.scheme!= nil {
+if let url = URL(string: text), url.scheme != nil {
 return (.url(url, fillVideo: true), nil)
 }
 return (nil, "URLまたは動画IDを入力してください")
 
-case.embed:
+case .embed:
 guard let id = extractVideoID(from: text) else {
 return (nil, "動画IDが取得できませんでした (YouTubeのURLか動画IDを入れてください)")
 }
 return (.html(embedHTML(videoID: id)), nil)
 
-case.normal:
-if let url = URL(string: text), url.scheme!= nil {
+case .normal:
+if let url = URL(string: text), url.scheme != nil {
 return (.url(url, fillVideo: false), nil)
 }
 if let id = extractVideoID(from: text),
@@ -123,9 +123,9 @@ return (nil, "URLまたは動画IDを入力してください")
 
 /// YouTube の URL / 各種形式から 11 文字の動画 ID を取り出す。素の ID も可。
 static func extractVideoID(from text: String) -> String? {
-let trimmed = text.trimmingCharacters(in:.whitespacesAndNewlines)
+let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
 let idPattern = "[A-Za-z0-9_-]{11}"
-if trimmed.range(of: "^\(idPattern)$", options:.regularExpression)!= nil {
+if trimmed.range(of: "^\(idPattern)$", options: .regularExpression)!= nil {
 return trimmed
 }
 let patterns = [
