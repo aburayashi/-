@@ -682,10 +682,10 @@ index 0000000..01f3acc
 +UIViewController *SGExternalDisplaySettingsPage(void);
 diff --git a/tweak/Sources/Shared/ExternalDisplay/ExternalDisplay.x b/tweak/Sources/Shared/ExternalDisplay/ExternalDisplay.x
 new file mode 100644
-index 0000000..3388f87
+index 0000000..52360da
 --- /dev/null
 +++ b/tweak/Sources/Shared/ExternalDisplay/ExternalDisplay.x
-@@ -0,0 +1,282 @@
+@@ -0,0 +1,318 @@
 +#import <UIKit/UIKit.h>
 +#import "Core/SGCore.h"
 +#import "Shared/Player/PlayerState.h"
@@ -911,9 +911,18 @@ index 0000000..3388f87
 +    sg_controller = nil;
 +}
 +
++// The first screen that is not the phone's own. Do not trust the order of
++// UIScreen.screens: the external display is not guaranteed to be last.
++static UIScreen *SGExternalScreen(void) {
++    for (UIScreen *screen in UIScreen.screens) {
++        if (screen != UIScreen.mainScreen) return screen;
++    }
++    return nil;
++}
++
 +static void SGExternalShow(UIScreen *screen) {
 +    if (sg_window) return;
-+    if (!screen) screen = UIScreen.screens.lastObject;
++    if (!screen) screen = SGExternalScreen();
 +    if (!screen || screen == UIScreen.mainScreen) return;
 +
 +    sg_controller = [SGExternalDisplayViewController new];
@@ -926,13 +935,40 @@ index 0000000..3388f87
 +    window.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
 +    // Not makeKeyAndVisible: the phone keeps its key window.
 +    window.hidden = NO;
++    // A scene-less window can land back on the main screen when first shown;
++    // pin it to the display again once it is visible.
++    if (!scene && window.screen != screen) window.screen = screen;
 +    sg_window = window;
 +
 +    // Progress only moves between state reports; tick it along.
 +    sg_timer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer) {
 +        [sg_controller refresh];
 +    }];
-+    SGLog(@"external display: showing now playing on %@ (scene: %@)", screen, scene ? @"yes" : @"no");
++    SGLog(@"external display: showing now playing on %@ (scene: %@, screens: %lu)",
++          screen, scene ? @"yes" : @"no", (unsigned long)UIScreen.screens.count);
++}
++
++// The slow guarantee behind the notifications: screen lists can lag the
++// connect notification, and a display attached before launch posts nothing
++// the observers would catch. Tick every two seconds and reconcile.
++static NSTimer *sg_watchTimer;
++
++static void SGExternalWatchTick(void) {
++    if (!SGEnabled(SGKeyExternalDisplay)) {
++        if (sg_window) SGExternalHide();
++        return;
++    }
++    UIScreen *external = SGExternalScreen();
++    if (external && !sg_window) SGExternalShow(external);
++    else if (!external && sg_window) SGExternalHide();
++}
++
++static void SGExternalStartWatch(void) {
++    if (sg_watchTimer) return;
++    sg_watchTimer = [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:YES block:^(NSTimer *timer) {
++        SGExternalWatchTick();
++    }];
++    SGExternalWatchTick();
 +}
 +
 +static void SGExternalHandleConnect(UIScreen *screen) {
@@ -959,11 +995,11 @@ index 0000000..3388f87
 +        if (sg_window && sg_window.screen == (UIScreen *)note.object) SGExternalHide();
 +    }];
 +    // Launched with the display already attached: no connect notification
-+    // fires, so check once the app is up.
++    // fires, so start the watch once the app is up.
 +    [center addObserverForName:UIApplicationDidBecomeActiveNotification object:nil
 +                         queue:NSOperationQueue.mainQueue
 +                    usingBlock:^(NSNotification *note) {
-+        if (!sg_window && UIScreen.screens.count > 1) SGExternalShow(nil);
++        SGExternalStartWatch();
 +    }];
 +}
 +
