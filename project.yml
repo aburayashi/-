@@ -12,34 +12,16 @@ targets:
     platform: iOS
     deploymentTarget: "17.0"
     sources:
-      - AppDelegate.swift
-      - SceneDelegate.swift
-      - RemoteViewController.swift
-      - ExternalDisplayManager.swift
-      - WebStageViewController.swift
-      - LaunchScreen.storyboard
-      - blocklist.json
-      - userscripts.js
+      - path: AppDelegate.swift
+      - path: SceneDelegate.swift
+      - path: RemoteViewController.swift
+      - path: ExternalDisplayManager.swift
+      - path: WebStageViewController.swift
+      - path: LaunchScreen.storyboard
+      - path: blocklist.json
+      - path: userscripts.js
     info:
-      # Info.plist は XcodeGen が properties から生成する (物理ファイルは置かない)。
-      properties:
-        CFBundleDisplayName: MonitorBrowser
-        UILaunchStoryboardName: LaunchScreen
-        UISupportedInterfaceOrientations:
-          - UIInterfaceOrientationPortrait
-          - UIInterfaceOrientationLandscapeLeft
-          - UIInterfaceOrientationLandscapeRight
-        # 複数シーン有効化が外部ディスプレイ用シーンを受けるための必須設定。
-        # iPhone 側 = SceneDelegate / 外部モニター側 = ExternalSceneDelegate。
-        UIApplicationSceneManifest:
-          UIApplicationSupportsMultipleScenes: true
-          UISceneConfigurations:
-            UIWindowSceneSessionRoleApplication:
-              - UISceneConfigurationName: Default
-                UISceneDelegateClassName: $(PRODUCT_MODULE_NAME).SceneDelegate
-            UIWindowSceneSessionRoleExternalDisplay:
-              - UISceneConfigurationName: External
-                UISceneDelegateClassName: $(PRODUCT_MODULE_NAME).ExternalSceneDelegate
+      path: Info.plist
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.user.monitorbrowser
