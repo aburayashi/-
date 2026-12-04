@@ -4,28 +4,21 @@
 
 // Full-screen video on a wired external display for the YouTube app.
 //
-// The app has no second-screen output over HDMI/USB-C, and on iOS 27 the
-// system only hands an app the external-display scene after it registers
-// a scene accessory — a window parked on the mirrored UIScreen never
-// composites (proven on device with the Taurus build of this idea).
-//
-// On-device lessons that shape this version:
-// - v0.2: the first video connected the scene and played full-screen;
-//   every later attempt stayed on mirroring. Disabling the registration
-//   when a video ended tore the scene down, and the system did not
-//   connect a second scene for the same display session on re-enable.
-// - v0.3: an off/on "nudge" while a connection was pending made even the
-//   first attempt fail — pushing disabled mid-connect cancels it.
-// So the registration, once enabled, is never disabled again by the
-// automation. The scene then lives for the whole display session: it
-// hosts the player's AVPlayerLayer while a video is loaded and a
-// standby view otherwise. Unplugging the display ends the session; the
-// next connection starts a fresh one.
-// - v0.5: on/off is the user's call, through a small floating "TV"
-//   toggle on the phone screen, persisted across launches. Off (the
-//   default) is completely stock behaviour. Turning it off is the one
-//   deliberate disable; if the scene does not come back when it is
-//   turned on again, re-plugging the display starts a fresh session.
+// Facts established on device and from the two apps' bundles:
+// - YouTube 21.15.5 is built with the iOS 26.2 SDK and has NO scene
+//   manifest (app-delegate lifecycle), so the iOS 27 scene-accessory
+//   gate that Spotify 9.1.90 (iOS 27 SDK) sits behind may not be the
+//   route this app honours at all.
+// - The accessory route connected exactly once (the first attempt, in
+//   v0.2) and never again in any later version, whatever the automation
+//   around the registration did. The UIScreen route was never cleanly
+//   tested on this app (v0.1's result was never reported).
+// So this version runs BOTH routes behind the user's TV toggle and,
+// instead of guessing further, reports the chain's state on the toggle
+// button itself: grey "TV" = off, red "TV" = on, waiting for the
+// system, orange = external scene connected, green = video is up on
+// the monitor. Whichever route the system honours wins; the scene
+// route is preferred when both are live.
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -42,6 +35,7 @@ static NSMutableArray *yt_registrations; // every UISceneAccessoryRegistration m
 static __weak UIViewController *yt_lastHost; // host of the newest registration
 static UIWindow *yt_buttonWindow;  // the floating toggle, on the phone
 static UIButton *yt_button;
+static int yt_sceneWaitTicks;      // ticks spent on, with video, without a scene
 
 static void YTWatchTick(void);
 
@@ -119,7 +113,7 @@ static void YTClearWindow(void) {
     yt_sceneHosted = NO;
 }
 
-// Fallback route: our own window on the external UIScreen.
+// The UIScreen route: our own window on the external screen.
 static void YTShowOnScreen(UIScreen *screen) {
     UIViewController *vc = [UIViewController new];
     vc.view.backgroundColor = UIColor.blackColor;
@@ -163,6 +157,9 @@ static UIViewController *YTStandbyController(void) {
 - (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session
       options:(UISceneConnectionOptions *)connectionOptions {
     if (![scene isKindOfClass:UIWindowScene.class]) return;
+    // The scene route wins over the screen route: hand the layer back
+    // before the screen window goes away.
+    if (yt_window && !yt_sceneHosted) YTClearWindow();
     UIWindowScene *windowScene = (UIWindowScene *)scene;
     UIViewController *vc = YTStandbyController();
     UIWindow *window = [[UIWindow alloc] initWithWindowScene:windowScene];
@@ -174,6 +171,7 @@ static UIViewController *YTStandbyController(void) {
     yt_window = window;
     yt_hostView = vc.view;
     yt_sceneHosted = YES;
+    yt_sceneWaitTicks = 0;
     YTWatchTick();
 }
 
@@ -190,17 +188,18 @@ static UIViewController *YTStandbyController(void) {
 
 @end
 
-// Registration plumbing. Everything iOS 27-only goes through the runtime;
-// the build SDK may predate the classes.
-static BOOL YTPersistedOn(void);
+#pragma mark - registration plumbing
+
+static BOOL YTPersistedOn(void) {
+    return [[NSUserDefaults standardUserDefaults] boolForKey:@"yt.externalDisplay.enabled"];
+}
 
 // A view controller in the app's own main interface to hang a
 // registration on: the topmost presented controller of the app's main
-// window. Never the tweak's own button window — a 52x34 floating window
-// is not "presented" in any sense the system honours. Apple's rule is
-// that the system presents the registration belonging to the topmost,
-// most recently presented view controller, so the registration has to
-// follow the interface as it changes.
+// window. Never the tweak's own button window. Apple's rule is that the
+// system presents the registration belonging to the topmost, most
+// recently presented view controller, so the registration follows the
+// interface as it changes.
 static UIViewController *YTBestHostController(void) {
     UIWindow *bestWindow = UIApplication.sharedApplication.keyWindow;
     if (!bestWindow || bestWindow == yt_buttonWindow || !bestWindow.rootViewController) {
@@ -246,13 +245,9 @@ static void YTRegisterOnHost(UIViewController *host) {
 }
 
 // Registrations are per view controller and coexist; the system presents
-// the one on the topmost presented controller. So while the toggle is
-// on, the current topmost controller must carry an enabled registration:
-// register a fresh one whenever the top of the interface changes. (A
-// single registration made once, early — possibly on a transient or
-// background controller — is simply never presented; that is the likely
-// reason v0.5 turned red yet never connected.) While off, disable
-// everything made so far and forget it.
+// the one on the topmost presented controller. While the toggle is on,
+// the current topmost controller must carry an enabled registration.
+// While off, disable everything made so far and forget it.
 static void YTReconcileRegistration(void) {
     if (!YTPersistedOn()) {
         if (yt_registrations.count) {
@@ -262,26 +257,32 @@ static void YTReconcileRegistration(void) {
             [yt_registrations removeAllObjects];
             yt_lastHost = nil;
             if (yt_layer) YTRestoreLayer();
+            if (yt_window && !yt_sceneHosted) YTClearWindow();
         }
         return;
     }
+    if (!NSClassFromString(@"UISceneAccessory")) return;
     UIViewController *host = YTBestHostController();
     if (host && host != yt_lastHost) YTRegisterOnHost(host);
 }
 
-// The toggle's state, persisted in the app's defaults. Off is stock
-// behaviour; on arms the external scene.
-static BOOL YTPersistedOn(void) {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"yt.externalDisplay.enabled"];
-}
+#pragma mark - floating toggle (also the status readout)
 
-#pragma mark - floating toggle
-
-static void YTRefreshButton(void) {
+static void YTUpdateButton(void) {
     if (!yt_button) return;
-    BOOL on = YTPersistedOn();
-    yt_button.backgroundColor = on ? [UIColor colorWithRed:0.90 green:0.12 blue:0.12 alpha:0.92]
-                                   : [UIColor colorWithWhite:0.10 alpha:0.62];
+    if (!YTPersistedOn()) {
+        yt_button.backgroundColor = [UIColor colorWithWhite:0.10 alpha:0.62];
+        [yt_button setTitle:@"TV" forState:UIControlStateNormal];
+    } else if (yt_layer) {
+        yt_button.backgroundColor = [UIColor colorWithRed:0.10 green:0.65 blue:0.20 alpha:0.92];
+        [yt_button setTitle:@"TV" forState:UIControlStateNormal];
+    } else if (yt_sceneHosted) {
+        yt_button.backgroundColor = [UIColor colorWithRed:0.95 green:0.55 blue:0.10 alpha:0.92];
+        [yt_button setTitle:@"TV" forState:UIControlStateNormal];
+    } else {
+        yt_button.backgroundColor = [UIColor colorWithRed:0.90 green:0.12 blue:0.12 alpha:0.92];
+        [yt_button setTitle:@"TV" forState:UIControlStateNormal];
+    }
 }
 
 @interface YTButtonController : UIViewController
@@ -302,14 +303,15 @@ static void YTRefreshButton(void) {
     [button addTarget:self action:@selector(togglePressed) forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:button];
     yt_button = button;
-    YTRefreshButton();
+    YTUpdateButton();
 }
 
 - (void)togglePressed {
     BOOL on = !YTPersistedOn();
     [[NSUserDefaults standardUserDefaults] setBool:on forKey:@"yt.externalDisplay.enabled"];
+    yt_sceneWaitTicks = 0;
     YTReconcileRegistration();
-    YTRefreshButton();
+    YTUpdateButton();
 }
 
 @end
@@ -339,26 +341,26 @@ static void YTEnsureButton(void) {
 
 #pragma mark - watch
 
-static void YTWatchTick(void) {
-    // The toggle must exist whether or not a display is attached, so the
-    // user can arm it before plugging anything in.
+static void YTWatchTickBody(void) {
     YTEnsureButton();
     UIScreen *external = YTExternalScreen();
     if (!external) {
+        yt_sceneWaitTicks = 0;
         if (yt_window && !yt_sceneHosted) YTClearWindow();
         return;
     }
+    if (!YTPersistedOn()) {
+        YTReconcileRegistration();
+        return;
+    }
+    YTReconcileRegistration();
     AVPlayerLayer *layer = YTFindPlayerLayer();
 
-    if (NSClassFromString(@"UISceneAccessory")) {
-        // iOS 27 route. The floating toggle decides; the scene only ever
-        // connects while it is on.
-        YTReconcileRegistration();
-        if (!yt_sceneHosted) return; // scene not connected (yet)
+    if (yt_sceneHosted) {
+        // Scene route is live; it owns the display.
+        yt_sceneWaitTicks = 0;
         if (!layer) {
-            // Standby: hand the layer back so the phone shows the video
-            // again (miniplayer etc.) and the monitor idles.
-            if (yt_layer) YTRestoreLayer();
+            if (yt_layer) YTRestoreLayer(); // standby
             return;
         }
         if (yt_layer == layer) {
@@ -370,18 +372,33 @@ static void YTWatchTick(void) {
         return;
     }
 
-    // Fallback route: our own window on the screen, only while playing.
     if (!layer) {
-        if (yt_window) YTClearWindow();
+        yt_sceneWaitTicks = 0;
+        if (yt_window) YTClearWindow(); // screen route idles back to mirroring
         return;
     }
-    if (yt_layer == layer && yt_window) {
-        yt_layer.frame = yt_hostView.bounds;
+    // No scene yet. Give the accessory route a few seconds to connect,
+    // then fall back to putting our own window on the screen — for an
+    // iOS 26 SDK app like this one, that may be the honoured route.
+    if (yt_window) { // screen route already up
+        if (yt_layer == layer) {
+            yt_layer.frame = yt_hostView.bounds;
+            return;
+        }
+        YTClearWindow();
+        YTShowOnScreen(external);
+        YTHostLayer(layer);
         return;
     }
-    if (yt_window) YTClearWindow();
-    YTShowOnScreen(external);
-    YTHostLayer(layer);
+    if (++yt_sceneWaitTicks >= 3) {
+        YTShowOnScreen(external);
+        YTHostLayer(layer);
+    }
+}
+
+static void YTWatchTick(void) {
+    YTWatchTickBody();
+    YTUpdateButton();
 }
 
 %ctor {
