@@ -68,6 +68,18 @@ index 241371f..2e0ea0a 100644
          audioEffects,
          autoMix,
          pageRow(@"Vibrations", @"iphone.radiowaves.left.and.right", ^UIViewController *{ return SGVibrationsSettingsPage(); }),
+diff --git a/tweak/Sources/Shared/Audio/SGAudioPipeline.h b/tweak/Sources/Shared/Audio/SGAudioPipeline.h
+index 7210e72..64f7af8 100644
+--- a/tweak/Sources/Shared/Audio/SGAudioPipeline.h
++++ b/tweak/Sources/Shared/Audio/SGAudioPipeline.h
+@@ -8,6 +8,7 @@ typedef enum {
+     SGAudioStageSpeedPitch,
+     SGAudioStageEffects,
+     SGAudioStageHaptics,
++    SGAudioStageVisualizer,
+     SGAudioStageCount
+ } SGAudioStage;
+ 
 diff --git a/tweak/Sources/Shared/AudioEffects/AudioEffects.h b/tweak/Sources/Shared/AudioEffects/AudioEffects.h
 index 0ebdd23..deb887f 100644
 --- a/tweak/Sources/Shared/AudioEffects/AudioEffects.h
@@ -667,10 +679,10 @@ index 0000000..bd2681e
 +uint64_t SGDSPOversamplerDropped(const SGDSPOversampler *oversampler);
 diff --git a/tweak/Sources/Shared/ExternalDisplay/ExternalDisplay.h b/tweak/Sources/Shared/ExternalDisplay/ExternalDisplay.h
 new file mode 100644
-index 0000000..9e65855
+index 0000000..ee356fc
 --- /dev/null
 +++ b/tweak/Sources/Shared/ExternalDisplay/ExternalDisplay.h
-@@ -0,0 +1,18 @@
+@@ -0,0 +1,19 @@
 +#import <UIKit/UIKit.h>
 +
 +// A big now playing view (artwork, title, artist, album, progress) shown on a
@@ -679,6 +691,7 @@ index 0000000..9e65855
 +// shows the phone's screen with black bars around it.
 +#define SGKeyExternalDisplay @"spotifyglass.externalDisplay"
 +#define SGKeyExternalDisplayStyle @"spotifyglass.externalDisplayStyle"
++#define SGKeyExternalDisplayVisualizer @"spotifyglass.externalDisplayVisualizer"
 +
 +// The now playing screen's look, picked on the settings page and read at
 +// launch like the switch: the square artwork, or the artwork as the label
@@ -691,16 +704,20 @@ index 0000000..9e65855
 +UIViewController *SGExternalDisplaySettingsPage(void);
 diff --git a/tweak/Sources/Shared/ExternalDisplay/ExternalDisplay.x b/tweak/Sources/Shared/ExternalDisplay/ExternalDisplay.x
 new file mode 100644
-index 0000000..3359458
+index 0000000..7f0e88e
 --- /dev/null
 +++ b/tweak/Sources/Shared/ExternalDisplay/ExternalDisplay.x
-@@ -0,0 +1,730 @@
+@@ -0,0 +1,1134 @@
 +#import <UIKit/UIKit.h>
++#import <AudioToolbox/AudioToolbox.h>
 +#import <CoreImage/CoreImage.h>
 +#import <objc/message.h>
++#import <stdatomic.h>
 +#import "Core/SGCore.h"
++#import "Shared/Audio/SGAudioPipeline.h"
 +#import "Shared/Player/PlayerState.h"
 +#import "ExternalDisplay.h"
++#import "SGVisualizerSpectrum.h"
 +
 +// The now playing screen for a connected external display.
 +//
@@ -712,6 +729,17 @@ index 0000000..3359458
 +// phone. Works under either look, so it lives in Shared with no gate beyond
 +// its own switch.
 +
++// The visualizer's ear on Spotify's output lives at the end of this file,
++// with the window management; the view asks it to listen only while the
++// record is on the display and a track is playing.
++static void SGVisualizerSetWanted(BOOL wanted);
++
++// The bars' colour before any artwork has offered one, and again when a
++// cover has no colour to take: the progress bar's light blue.
++static UIColor *SGVisualizerFallbackColor(void) {
++    return [UIColor colorWithRed:0.667 green:0.863 blue:1.0 alpha:1.0];
++}
++
 +#pragma mark - view
 +
 +// The layout is the "C1b2" design chosen from rendered candidates: the
@@ -722,7 +750,10 @@ index 0000000..3359458
 +// sizes are proportions of the display, computed in layoutSubviews, so
 +// the composition holds at any monitor resolution. The Vinyl style keeps
 +// the whole composition and only swaps the square artwork for a record
-+// whose label is the artwork, spinning while the track plays.
++// whose label is the artwork, spinning while the track plays. Around the
++// record the visualizer draws its ring of bars — the sound's spectrum,
++// heard off Spotify's own output — with a soft glow under them, both in a
++// colour taken from the artwork itself.
 +
 +// A rounded progress bar with a knob, which UIProgressView cannot draw.
 +@interface SGProgressBarView : UIView
@@ -797,7 +828,23 @@ index 0000000..3359458
 +@property (nonatomic, strong) UILabel *totalLabel;
 +@property (nonatomic, strong) UILabel *pausedLabel;
 +@property (nonatomic, copy) NSString *artworkURLString;
++@property (nonatomic) BOOL visualizerOn;
++@property (nonatomic, strong) CAShapeLayer *glowLayer;
++@property (nonatomic, strong) CAShapeLayer *barLayer;
++@property (nonatomic, strong) UIColor *visualizerColor;
++@property (nonatomic, strong) NSTimer *visualizerTimer;
++@property (nonatomic) CGPoint visualizerCenter;
++@property (nonatomic) CGFloat visualizerInnerRadius;
++@property (nonatomic) CGFloat visualizerMaxLength;
++@property (nonatomic) float visualizerPeak;
++@property (nonatomic) uint64_t visualizerGeneration;
++@property (nonatomic) CFTimeInterval visualizerFreshAt;
++@property (nonatomic) CFTimeInterval visualizerLastTick;
++@property (nonatomic) BOOL visualizerSettled;
 +- (void)refresh;
++- (void)visualizerTimerSync;
++- (void)visualizerTick;
++- (void)visualizerDraw;
 +@end
 +
 +static NSString *SGTimeString(double seconds) {
@@ -887,7 +934,10 @@ index 0000000..3359458
 +    }];
 +}
 +
-+@implementation SGExternalDisplayViewController
++@implementation SGExternalDisplayViewController {
++    float _vizValues[SGVisualizerBands];   // eased, what the bars are heading from
++    float _vizDraw[SGVisualizerBands];     // spread between neighbours, what is drawn
++}
 +
 +- (void)viewDidLoad {
 +    [super viewDidLoad];
@@ -897,6 +947,9 @@ index 0000000..3359458
 +    // Read once, like every switch: a style change applies on the restart
 +    // the settings page already asks for.
 +    self.style = (SGExternalDisplayStyle)SGInt(SGKeyExternalDisplayStyle, SGExternalDisplayStyleArtwork);
++    self.visualizerOn = SGEnabled(SGKeyExternalDisplayVisualizer);
++    self.visualizerColor = SGVisualizerFallbackColor();
++    self.visualizerPeak = SGVisualizerFloor;
 +
 +    self.backgroundView = [UIImageView new];
 +    self.backgroundView.contentMode = UIViewContentModeScaleAspectFill;
@@ -962,6 +1015,27 @@ index 0000000..3359458
 +    self.spindleView = [UIView new];
 +    self.spindleView.backgroundColor = [UIColor colorWithWhite:0.9 alpha:1];
 +    [self.discView addSubview:self.spindleView];
++
++    // The visualizer: two shape layers over the record, under the text.
++    // The bars are one stroked path of 72 lines; the glow is the same path
++    // stroked wide and faint underneath, so a frame costs two path swaps
++    // and no new layers. Their colour comes from the artwork (see
++    // SGExternalVisualizerColor below) and is set on every draw.
++    if (vinyl && self.visualizerOn) {
++        NSDictionary *noActions = @{@"path": NSNull.null, @"strokeColor": NSNull.null, @"lineWidth": NSNull.null};
++        self.glowLayer = [CAShapeLayer layer];
++        self.glowLayer.fillColor = NULL;
++        self.glowLayer.lineCap = kCALineCapRound;
++        self.glowLayer.lineJoin = kCALineJoinRound;
++        self.glowLayer.actions = noActions;
++        [self.view.layer addSublayer:self.glowLayer];
++        self.barLayer = [CAShapeLayer layer];
++        self.barLayer.fillColor = NULL;
++        self.barLayer.lineCap = kCALineCapRound;
++        self.barLayer.lineJoin = kCALineJoinRound;
++        self.barLayer.actions = noActions;
++        [self.view.layer addSublayer:self.barLayer];
++    }
 +
 +    self.titleLabel = [UILabel new];
 +    self.titleLabel.textColor = UIColor.whiteColor;
@@ -1044,6 +1118,23 @@ index 0000000..3359458
 +        CGFloat spindle = MAX(8, art * 0.035);
 +        self.spindleView.frame = CGRectMake((art - spindle) / 2, (art - spindle) / 2, spindle, spindle);
 +        self.spindleView.layer.cornerRadius = spindle / 2;
++        if (self.barLayer) {
++            // The ring hugs the record: it starts a breath outside the
++            // rim, and no bar may reach past the nearest screen edge, so
++            // the circle stays a circle at any display size.
++            self.visualizerCenter = CGPointMake(CGRectGetMidX(self.discShadowView.frame),
++                                                CGRectGetMidY(self.discShadowView.frame));
++            self.visualizerInnerRadius = art / 2 + H * 0.016;
++            CGFloat reach = MIN(MIN(self.visualizerCenter.x, W - self.visualizerCenter.x),
++                                MIN(self.visualizerCenter.y, H - self.visualizerCenter.y));
++            self.visualizerMaxLength = MAX(0, reach - self.visualizerInnerRadius - H * 0.012);
++            self.glowLayer.frame = self.view.bounds;
++            self.barLayer.frame = self.view.bounds;
++            CGFloat barWidth = MAX(3, H * 0.0055);
++            self.barLayer.lineWidth = barWidth;
++            self.glowLayer.lineWidth = barWidth * 3.2;
++            [self visualizerDraw];
++        }
 +    } else {
 +        self.artworkShadowView.frame = CGRectMake(W * 0.078, (H - art) / 2, art, art);
 +        self.artworkShadowView.layer.cornerRadius = art * 0.052;
@@ -1110,6 +1201,121 @@ index 0000000..3359458
 +    }
 +}
 +
++#pragma mark - the visualizer
++
++// The bars are redrawn by a plain timer at 30 frames a second, not a
++// display link: a link would pace itself against the phone's screen, and
++// the external scene has no say in that. The timer runs only while the
++// record is on a display and the bars have not settled; a pause lets them
++// fall to their stubs, and then it stops until the next refresh.
++- (void)visualizerTimerSync {
++    BOOL wanted = self.style == SGExternalDisplayStyleVinyl && self.visualizerOn && self.barLayer &&
++                  self.view.window != nil && !self.visualizerSettled;
++    if (wanted && !self.visualizerTimer) {
++        self.visualizerTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 / 30 repeats:YES
++            block:^(NSTimer *timer) { [self visualizerTick]; }];
++    } else if (!wanted && self.visualizerTimer) {
++        [self.visualizerTimer invalidate];
++        self.visualizerTimer = nil;
++        self.visualizerLastTick = 0;
++    }
++}
++
++- (void)visualizerTick {
++    if (self.view.window == nil) {
++        [self visualizerTimerSync];
++        return;
++    }
++    CFTimeInterval now = CACurrentMediaTime();
++    double dt = self.visualizerLastTick > 0 ? now - self.visualizerLastTick : 1.0 / 30;
++    self.visualizerLastTick = now;
++    if (dt > 0.1) dt = 0.1;
++
++    float levels[SGVisualizerBands];
++    uint64_t generation = SGVisualizerSpectrumRead(levels);
++    if (generation != self.visualizerGeneration) {
++        self.visualizerGeneration = generation;
++        self.visualizerFreshAt = now;
++    }
++    SPTPlayerState *state = SGPlayerState();
++    BOOL playing = state.track && !state.isPaused;
++    // No new analysis for a third of a second reads as silence: a pause, a
++    // stall, or a tap that never ran.
++    BOOL fresh = playing && generation > 0 && now - self.visualizerFreshAt < 0.35;
++
++    float targets[SGVisualizerBands];
++    if (fresh) {
++        // The loudest band of late sets the top, falling slowly, so a
++        // quiet track moves as much as a loud one; a band's share of the
++        // 40 dB under it is its length. A rise toward the treble, since
++        // music has less there.
++        float top = self.visualizerPeak;
++        float current = SGVisualizerFloor;
++        for (int i = 0; i < SGVisualizerBands; i++) current = MAX(current, levels[i] + i * 0.15f);
++        top = MAX(top - (float)(4 * dt), current);
++        if (top < -60) top = -60;
++        self.visualizerPeak = top;
++        for (int i = 0; i < SGVisualizerBands; i++) {
++            float value = (levels[i] + i * 0.15f - (top - 40)) / 40;
++            targets[i] = value < 0 ? 0 : value > 1 ? 1 : value;
++        }
++    } else {
++        for (int i = 0; i < SGVisualizerBands; i++) targets[i] = 0;
++    }
++
++    // Up quickly, down slowly, so hits land and decays sing.
++    float up = 1 - expf((float)(-dt / 0.07)), down = 1 - expf((float)(-dt / 0.35));
++    float highest = 0;
++    for (int i = 0; i < SGVisualizerBands; i++) {
++        float value = _vizValues[i];
++        value += (targets[i] - value) * (targets[i] > value ? up : down);
++        _vizValues[i] = value;
++        if (value > highest) highest = value;
++    }
++    // Each bar shares a little with its neighbours, so one loud band is a
++    // swell around the record and not a spike.
++    for (int i = 0; i < SGVisualizerBands; i++) {
++        float prev = _vizValues[(i + SGVisualizerBands - 1) % SGVisualizerBands];
++        float next = _vizValues[(i + 1) % SGVisualizerBands];
++        _vizDraw[i] = 0.5f * _vizValues[i] + 0.25f * prev + 0.25f * next;
++    }
++    [self visualizerDraw];
++
++    if (!playing && highest < 0.02f) {
++        self.visualizerSettled = YES;
++        [self visualizerTimerSync];
++    } else {
++        self.visualizerSettled = NO;
++    }
++}
++
++// One path for both layers: 72 lines out from the record, the first band
++// at three o'clock and the pitch rising clockwise. At rest every bar
++// keeps a short stub, so the ring is still there between songs.
++- (void)visualizerDraw {
++    if (!self.barLayer || self.visualizerMaxLength <= 0) return;
++    CGFloat stub = self.visualizerMaxLength * 0.14;
++    CGMutablePathRef path = CGPathCreateMutable();
++    for (int i = 0; i < SGVisualizerBands; i++) {
++        CGFloat angle = (CGFloat)i / SGVisualizerBands * 2 * (CGFloat)M_PI;
++        CGFloat length = stub + _vizDraw[i] * (self.visualizerMaxLength - stub);
++        CGFloat cosA = cosf((float)angle), sinA = sinf((float)angle);
++        CGPathMoveToPoint(path, NULL,
++                          self.visualizerCenter.x + cosA * self.visualizerInnerRadius,
++                          self.visualizerCenter.y + sinA * self.visualizerInnerRadius);
++        CGPathAddLineToPoint(path, NULL,
++                             self.visualizerCenter.x + cosA * (self.visualizerInnerRadius + length),
++                             self.visualizerCenter.y + sinA * (self.visualizerInnerRadius + length));
++    }
++    self.barLayer.path = path;
++    self.glowLayer.path = path;
++    CGPathRelease(path);
++    CGFloat red, green, blue, alpha;
++    [self.visualizerColor getRed:&red green:&green blue:&blue alpha:&alpha];
++    self.barLayer.strokeColor = [UIColor colorWithRed:red green:green blue:blue alpha:0.95].CGColor;
++    self.glowLayer.strokeColor = [UIColor colorWithRed:red green:green blue:blue alpha:0.16].CGColor;
++}
++
 +- (void)refresh {
 +    if (![NSThread isMainThread]) {
 +        dispatch_async(dispatch_get_main_queue(), ^{ [self refresh]; });
@@ -1127,6 +1333,9 @@ index 0000000..3359458
 +        self.totalLabel.text = @"0:00";
 +        [self setArtworkURL:nil];
 +        [self setDiscSpinning:NO];
++        SGVisualizerSetWanted(NO);
++        self.visualizerSettled = NO;
++        [self visualizerTimerSync];
 +        [self.view setNeedsLayout];
 +        return;
 +    }
@@ -1137,6 +1346,9 @@ index 0000000..3359458
 +    self.albumLabel.text = [album isKindOfClass:NSString.class] ? album : nil;
 +    self.pausedLabel.hidden = !state.isPaused;
 +    [self setDiscSpinning:!state.isPaused];
++    SGVisualizerSetWanted(self.style == SGExternalDisplayStyleVinyl && self.visualizerOn);
++    if (!state.isPaused) self.visualizerSettled = NO;
++    [self visualizerTimerSync];
 +
 +    // state.position already runs on while playing; paused states sit at
 +    // positionAsOfTimestamp. Same reading as the now playing bar's.
@@ -1175,13 +1387,76 @@ index 0000000..3359458
 +    return result;
 +}
 +
++// The visualizer's colour, taken from the artwork: its most vibrant hue.
++// The cover is shrunk to a grid and every pixel weighed by how colourful
++// it is — saturation squared, tempered by brightness — so a small bright
++// part of the cover counts for more than a large dull one, and near-black,
++// near-white and grey pixels, which carry no hue worth taking, are left
++// out. The winning hue is then lifted (saturation at least 0.55, value at
++// least 0.85) until it reads against the blurred wash of the same artwork
++// behind the bars, which the dim and the shade have already darkened.
++// A cover with no colourful hue at all — a black-and-white sleeve —
++// answers nil, and the bars keep their fallback blue.
++static UIColor *SGExternalVisualizerColor(UIImage *image) {
++    CGImageRef cg = image.CGImage;
++    if (!cg) return nil;
++    enum { size = 24 };
++    uint8_t pixels[size * size * 4];
++    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
++    CGContextRef context = CGBitmapContextCreate(pixels, size, size, 8, size * 4, space,
++        kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
++    CGColorSpaceRelease(space);
++    if (!context) return nil;
++    CGContextSetInterpolationQuality(context, kCGInterpolationLow);
++    CGContextDrawImage(context, CGRectMake(0, 0, size, size), cg);
++    CGContextRelease(context);
++
++    enum { kHueBins = 24 };
++    double weight[kHueBins] = {0}, red[kHueBins] = {0}, green[kHueBins] = {0}, blue[kHueBins] = {0}, sat[kHueBins] = {0};
++    for (int i = 0; i < size * size; i++) {
++        double r = pixels[i * 4] / 255.0, g = pixels[i * 4 + 1] / 255.0, b = pixels[i * 4 + 2] / 255.0;
++        double max = MAX(r, MAX(g, b)), min = MIN(r, MIN(g, b)), delta = max - min;
++        if (max < 0.07 || max > 0.98 || delta < 0.02) continue;
++        double s = delta / max;
++        double hue;
++        if (max == r) hue = fmod((g - b) / delta, 6);
++        else if (max == g) hue = (b - r) / delta + 2;
++        else hue = (r - g) / delta + 4;
++        hue /= 6;
++        if (hue < 0) hue += 1;
++        double w = s * s * (0.3 + 0.7 * max);
++        int bin = (int)(hue * kHueBins) % kHueBins;
++        weight[bin] += w;
++        red[bin] += w * r;
++        green[bin] += w * g;
++        blue[bin] += w * b;
++        sat[bin] += w * s;
++    }
++    int best = -1;
++    for (int bin = 0; bin < kHueBins; bin++) {
++        if (weight[bin] > 0 && (best < 0 || weight[bin] > weight[best])) best = bin;
++    }
++    if (best < 0 || sat[best] / weight[best] < 0.22) return nil;
++    UIColor *picked = [UIColor colorWithRed:red[best] / weight[best]
++                                      green:green[best] / weight[best]
++                                       blue:blue[best] / weight[best] alpha:1];
++    CGFloat h, s, v, a;
++    if (![picked getHue:&h saturation:&s brightness:&v alpha:&a]) return nil;
++    s = MIN(0.9, MAX(0.55, s));
++    v = MIN(1.0, MAX(0.85, v));
++    return [UIColor colorWithHue:h saturation:s brightness:v alpha:1];
++}
++
 +- (void)setArtworkURL:(NSString *)urlString {
 +    if ([urlString isEqualToString:self.artworkURLString]) return;
 +    self.artworkURLString = urlString;
 +    self.artworkView.image = nil;
 +    self.labelView.image = nil;
 +    self.backgroundView.image = nil;
-+    if (!urlString.length) return;
++    if (!urlString.length) {
++        self.visualizerColor = SGVisualizerFallbackColor();
++        return;
++    }
 +    NSURL *url = [NSURL URLWithString:urlString];
 +    if (!url) return;
 +    [[NSURLSession.sharedSession dataTaskWithURL:url
@@ -1198,15 +1473,143 @@ index 0000000..3359458
 +        });
 +        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
 +            UIImage *background = SGExternalBackgroundImage(image);
-+            if (!background) return;
++            UIColor *vizColor = SGExternalVisualizerColor(image);
++            if (!background && !vizColor) return;
 +            dispatch_async(dispatch_get_main_queue(), ^{
-+                if ([self.artworkURLString isEqualToString:urlString]) self.backgroundView.image = background;
++                if ([self.artworkURLString isEqualToString:urlString]) {
++                    if (background) self.backgroundView.image = background;
++                    if (vizColor) self.visualizerColor = vizColor;
++                }
 +            });
 +        });
 +    }] resume];
 +}
 +
 +@end
++
++#pragma mark - the visualizer's ear
++
++// The bars follow Spotify's own output, heard the way Music Haptics hears
++// it: the audio pipeline (Shared/Audio) hands every registered stage the
++// buffer bound for the speaker after it renders, in the output unit's own
++// format (the hardware's rate, a buffer per channel). This stage mixes it
++// to mono and feeds the spectrum (SGVisualizerSpectrum). The stage is new
++// — the pipeline's stages were Sing, Speed and Pitch, Effects and
++// Haptics, and SGAudioStageVisualizer joins them at the end, observing
++// only: the buffer is read, never written. Sound that never passes the
++// unit (Connect, AirPlay to another device) is never heard, and the bars
++// settle, which is the honest answer for it.
++//
++// Threading: the callback runs on the render thread and only touches
++// atomics and the spectrum, which is built for exactly that. It checks
++// sg_vizWanted before anything else, so a record that is not on a display
++// costs one atomic load a buffer.
++
++static atomic_bool sg_vizWanted;
++// The format of the buffers the callback gets, packed as Music Haptics
++// packs it: flags in the low 32 bits, then channels, then bytes a sample,
++// with the rate's bits beside it, so the render thread never reads half
++// of a change.
++static atomic_uint_fast64_t sg_vizLayout, sg_vizRateBits;
++static atomic_uint_fast64_t sg_vizSkipped;   // renders not laid out as the format says
++
++static void SGVisualizerSetWanted(BOOL wanted) {
++    atomic_store_explicit(&sg_vizWanted, wanted, memory_order_relaxed);
++}
++
++static void SGVisualizerStoreRate(double rate) {
++    uint64_t bits;
++    memcpy(&bits, &rate, sizeof bits);
++    atomic_store_explicit(&sg_vizRateBits, bits, memory_order_relaxed);
++}
++
++static double SGVisualizerRate(void) {
++    uint64_t bits = atomic_load_explicit(&sg_vizRateBits, memory_order_relaxed);
++    double rate;
++    memcpy(&rate, &bits, sizeof rate);
++    return rate;
++}
++
++static inline float SGVisualizerSample(const void *data, UInt32 index, UInt32 bytes, BOOL isFloat, UInt32 fraction) {
++    if (bytes == 4) {
++        if (isFloat) return ((const float *)data)[index];
++        int32_t value = ((const int32_t *)data)[index];
++        return fraction ? (float)((double)value / (double)(1u << fraction)) : (float)(value / 2147483648.0);
++    }
++    return ((const int16_t *)data)[index] / 32768.0f;
++}
++
++enum { kVizMonoFrames = 4096 };
++static float sg_vizMono[kVizMonoFrames];
++
++static OSStatus SGVisualizerRendered(void *refCon, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *timestamp,
++                                     UInt32 bus, UInt32 frames, AudioBufferList *data) {
++    if (!(*flags & kAudioUnitRenderAction_PostRender) || bus != 0 || !data || !data->mNumberBuffers || !frames) return noErr;
++    if (!atomic_load_explicit(&sg_vizWanted, memory_order_relaxed)) return noErr;
++    if (*flags & kAudioUnitRenderAction_OutputIsSilence) return noErr;
++
++    uint64_t layout = atomic_load_explicit(&sg_vizLayout, memory_order_relaxed);
++    UInt32 formatFlags = (UInt32)layout, channels = (UInt32)(layout >> 32) & 0xffff, bytes = (UInt32)(layout >> 48);
++    BOOL isFloat = (formatFlags & kAudioFormatFlagIsFloat) != 0;
++    BOOL split = (formatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
++    UInt32 fraction = (formatFlags & kLinearPCMFormatFlagsSampleFractionMask) >> kLinearPCMFormatFlagsSampleFractionShift;
++    if ((bytes != 2 && bytes != 4) || channels < 1) return noErr;
++    BOOL fits = split ? data->mNumberBuffers == channels : data->mNumberBuffers == 1 && data->mBuffers[0].mNumberChannels == channels;
++    for (UInt32 b = 0; fits && b < data->mNumberBuffers; b++) {
++        fits = data->mBuffers[b].mData && data->mBuffers[b].mDataByteSize == frames * bytes * (split ? 1 : channels);
++    }
++    if (!fits) {
++        atomic_fetch_add_explicit(&sg_vizSkipped, 1, memory_order_relaxed);
++        return noErr;
++    }
++
++    double sampleRate = SGVisualizerRate();
++    if (sampleRate <= 0) return noErr;
++
++    // The first two channels; a mono output is both.
++    const void *left = data->mBuffers[0].mData, *right = split && channels > 1 ? data->mBuffers[1].mData : left;
++    UInt32 stride = split ? 1 : channels, rightOffset = !split && channels > 1 ? 1 : 0;
++    for (UInt32 done = 0; done < frames;) {
++        UInt32 count = MIN(frames - done, (UInt32)kVizMonoFrames);
++        for (UInt32 i = 0; i < count; i++) {
++            UInt32 at = (done + i) * stride;
++            sg_vizMono[i] = 0.5f * (SGVisualizerSample(left, at, bytes, isFloat, fraction) +
++                                    SGVisualizerSample(right, at + rightOffset, bytes, isFloat, fraction));
++        }
++        SGVisualizerSpectrumFeed(sg_vizMono, count, sampleRate);
++        done += count;
++    }
++    return noErr;
++}
++
++// The format the callback's buffers are in: the RemoteIO unit's output
++// side, the hardware's, read when the pipeline says the output started or
++// changed. A format the callback cannot read leaves the buffers alone.
++static void SGVisualizerReadFormat(AudioUnit unit) {
++    AudioStreamBasicDescription format = {0};
++    UInt32 size = sizeof format;
++    OSStatus status = AudioUnitGetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 0, &format, &size);
++    UInt32 bytes = format.mBitsPerChannel / 8;
++    BOOL takes = status == noErr && format.mFormatID == kAudioFormatLinearPCM && format.mSampleRate > 0 &&
++                 format.mChannelsPerFrame >= 1 && (bytes == 2 || bytes == 4) &&
++                 ((format.mFormatFlags & kAudioFormatFlagIsFloat) || (format.mFormatFlags & kAudioFormatFlagIsSignedInteger));
++    static double loggedRate;
++    if (takes && format.mSampleRate != loggedRate) {
++        loggedRate = format.mSampleRate;
++        SGLog(@"external display: the visualizer listens to Spotify's output at %.0f Hz, %u channels",
++              format.mSampleRate, (unsigned)format.mChannelsPerFrame);
++    }
++    if (!takes) {
++        atomic_store(&sg_vizLayout, 0);
++        return;
++    }
++    SGVisualizerStoreRate(format.mSampleRate);
++    atomic_store(&sg_vizLayout, (uint64_t)format.mFormatFlags |
++                                 (uint64_t)(format.mChannelsPerFrame & 0xffff) << 32 |
++                                 (uint64_t)bytes << 48);
++}
++
++static const SGAudioProcessor sg_vizProcessor = {SGVisualizerReadFormat, SGVisualizerRendered};
 +
 +#pragma mark - window management
 +
@@ -1246,6 +1649,8 @@ index 0000000..3359458
 +    } else {
 +        [sg_timer invalidate];
 +        sg_timer = nil;
++        // No display, nothing to draw for: the visualizer's ear closes too.
++        SGVisualizerSetWanted(NO);
 +    }
 +}
 +
@@ -1404,6 +1809,18 @@ index 0000000..3359458
 +%ctor {
 +    if (!SGEnabled(SGKeyExternalDisplay)) return;
 +
++    // The visualizer's ear, registered while the tweak loads, and only
++    // when the launch's settings call for it: the record, with the
++    // visualizer on. Not reaching the output leaves the record turning
++    // without bars rather than anything worse.
++    if (SGInt(SGKeyExternalDisplayStyle, SGExternalDisplayStyleArtwork) == SGExternalDisplayStyleVinyl &&
++        SGEnabled(SGKeyExternalDisplayVisualizer)) {
++        SGVisualizerSpectrumPrepare();
++        if (!SGAudioPipelineRegister(SGAudioStageVisualizer, &sg_vizProcessor)) {
++            SGLog(@"external display: Spotify's output cannot be reached, the visualizer is inactive");
++        }
++    }
++
 +    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
 +    [center addObserverForName:UIScreenDidConnectNotification object:nil
 +                         queue:NSOperationQueue.mainQueue
@@ -1427,10 +1844,10 @@ index 0000000..3359458
 +#pragma clang diagnostic pop
 diff --git a/tweak/Sources/Shared/ExternalDisplay/ExternalDisplaySettings.m b/tweak/Sources/Shared/ExternalDisplay/ExternalDisplaySettings.m
 new file mode 100644
-index 0000000..30cc626
+index 0000000..14d98b6
 --- /dev/null
 +++ b/tweak/Sources/Shared/ExternalDisplay/ExternalDisplaySettings.m
-@@ -0,0 +1,14 @@
+@@ -0,0 +1,15 @@
 +// The external display's settings: the switch and the look, read at launch
 +// like the rest.
 +#import "Core/SGCore.h"
@@ -1442,8 +1859,154 @@ index 0000000..30cc626
 +        SGSection(nil, @[
 +            SGSwitchRow(@"Now playing screen", @"Artwork, title and progress on a connected monitor or TV instead of the mirrored phone screen", SGKeyExternalDisplay),
 +            SGChoiceRow(@"Style", @"Artwork shows the square cover; Vinyl makes it the label of a record that spins while the track plays", SGKeyExternalDisplayStyle, @[@"Artwork", @"Vinyl"], SGExternalDisplayStyleArtwork),
++            SGSwitchRow(@"Visualizer", @"A ring of bars around the record that follows the sound, in a colour taken from the artwork. Vinyl style only", SGKeyExternalDisplayVisualizer),
 +        ]),
 +    ] footer:@"Shows while a display is connected by cable. Playback is still controlled on the phone."];
++}
+diff --git a/tweak/Sources/Shared/ExternalDisplay/SGVisualizerSpectrum.h b/tweak/Sources/Shared/ExternalDisplay/SGVisualizerSpectrum.h
+new file mode 100644
+index 0000000..8c5003d
+--- /dev/null
++++ b/tweak/Sources/Shared/ExternalDisplay/SGVisualizerSpectrum.h
+@@ -0,0 +1,29 @@
++// The external display visualizer's spectrum (SGVisualizerSpectrum.m): what Spotify's output plays,
++// cut into SGVisualizerBands bands spaced evenly in pitch from the bottom of hearing to the top, each
++// band's level in dB, 0 dB being a full scale sine in it. Shared's own copy of the analysis the
++// redesign's player visualizer runs (SGRSpectrum in Redesigned/Player): the layers keep their own,
++// as with the tab bar and the accent colour, and this one is cut finer, a bar for every step around
++// the record.
++//
++// Every 1024 samples the last 4096, through a Hann window and Accelerate's real FFT, are summed into
++// the bands and published, so at 48 kHz about 47 times a second.
++//
++// Threading: SGVisualizerSpectrumPrepare on the main thread, once, before anything is fed.
++// SGVisualizerSpectrumFeed on the render thread only, one thread at a time: it allocates nothing and
++// takes no lock. SGVisualizerSpectrumRead from any thread. What it reads can mix two analyses, a band
++// from each, which nothing drawn can show.
++#import <stdint.h>
++
++enum { SGVisualizerBands = 72 };
++// What a band reads with nothing in it, and the least SGVisualizerSpectrumRead hands out.
++#define SGVisualizerFloor (-100.0f)
++
++// Makes the FFT's tables. Repeat calls do nothing. Lives as long as the process: the render thread
++// may be in SGVisualizerSpectrumFeed at any time.
++void SGVisualizerSpectrumPrepare(void);
++// Samples, mono, at `sampleRate`. A new rate starts the window over. Does nothing before
++// SGVisualizerSpectrumPrepare.
++void SGVisualizerSpectrumFeed(const float *samples, uint32_t count, double sampleRate);
++// The last levels into `levels`, low band first; answers how many analyses there have been, so a
++// caller can tell when nothing new came (paused, or the tap never ran).
++uint64_t SGVisualizerSpectrumRead(float levels[SGVisualizerBands]);
+diff --git a/tweak/Sources/Shared/ExternalDisplay/SGVisualizerSpectrum.m b/tweak/Sources/Shared/ExternalDisplay/SGVisualizerSpectrum.m
+new file mode 100644
+index 0000000..9f423a4
+--- /dev/null
++++ b/tweak/Sources/Shared/ExternalDisplay/SGVisualizerSpectrum.m
+@@ -0,0 +1,104 @@
++// The visualizer's spectrum (SGVisualizerSpectrum.h): a ring of the last kSize samples, analyzed
++// every kHop. Shared's own copy of Redesigned/Player's SGRSpectrum, cut to 72 bands for the ring
++// around the record.
++#import <Accelerate/Accelerate.h>
++#import <math.h>
++#import <stdatomic.h>
++#import <string.h>
++#import "SGVisualizerSpectrum.h"
++
++enum { kLog2Size = 12, kSize = 1 << kLog2Size, kHalf = kSize / 2, kHop = 1024 };
++// The bands' edges: the bottom of a kick at the bottom, the air of cymbals at the top.
++static const double kLowest = 40, kHighest = 16000;
++
++// Main thread, once, before the render thread reads them.
++static FFTSetup sg_setup;
++static float sg_window[kSize];
++static atomic_bool sg_prepared;
++
++// The render thread's own.
++static float sg_ring[kSize], sg_windowed[kSize], sg_real[kHalf], sg_imag[kHalf], sg_power[kHalf];
++static uint32_t sg_at, sg_sinceLast, sg_filled;
++static double sg_rate;
++static uint32_t sg_from[SGVisualizerBands], sg_to[SGVisualizerBands];   // bins, the end not included
++
++// Published.
++static _Atomic(float) sg_levels[SGVisualizerBands];
++static _Atomic(uint64_t) sg_generation;
++
++void SGVisualizerSpectrumPrepare(void) {
++    if (atomic_load(&sg_prepared)) return;
++    sg_setup = vDSP_create_fftsetup(kLog2Size, kFFTRadix2);
++    vDSP_hann_window(sg_window, kSize, vDSP_HANN_DENORM);
++    for (int band = 0; band < SGVisualizerBands; band++) atomic_store(&sg_levels[band], SGVisualizerFloor);
++    atomic_store_explicit(&sg_prepared, true, memory_order_release);
++}
++
++// A band takes the bins whose middles are in it, and at least one, so the low bands, narrower than
++// a bin, still read something; two of them can read the same bin.
++static void setRate(double rate) {
++    sg_rate = rate;
++    sg_at = sg_sinceLast = sg_filled = 0;
++    memset(sg_ring, 0, sizeof sg_ring);
++    double binHz = rate / kSize, ratio = pow(kHighest / kLowest, 1.0 / SGVisualizerBands);
++    for (int band = 0; band < SGVisualizerBands; band++) {
++        double low = kLowest * pow(ratio, band), high = low * ratio;
++        uint32_t from = (uint32_t)fmax(1, ceil(low / binHz)), to = (uint32_t)fmin(kHalf, ceil(high / binHz));
++        if (from >= kHalf) from = kHalf - 1;
++        sg_from[band] = from;
++        sg_to[band] = to > from ? to : from + 1;
++    }
++}
++
++// The power over a band, summed, as a full scale sine's: a Hann window keeps 3/8 of a sine's power
++// over its bins, and vDSP's real FFT gives twice the DFT, so a sine of amplitude A sums to
++// 3/8 * kSize^2 * A^2 here.
++static void analyse(void) {
++    // The ring from its oldest sample, windowed.
++    uint32_t tail = kSize - sg_at;
++    vDSP_vmul(sg_ring + sg_at, 1, sg_window, 1, sg_windowed, 1, tail);
++    vDSP_vmul(sg_ring, 1, sg_window + tail, 1, sg_windowed + tail, 1, sg_at);
++    DSPSplitComplex split = {sg_real, sg_imag};
++    vDSP_ctoz((const DSPComplex *)sg_windowed, 2, &split, 1, kHalf);
++    vDSP_fft_zrip(sg_setup, &split, 1, kLog2Size, kFFTDirection_Forward);
++    // The first bin's imaginary part is the Nyquist bin's real one, which no band reaches.
++    sg_imag[0] = 0;
++    vDSP_zvmags(&split, 1, sg_power, 1, kHalf);
++    const float scale = 1.0f / (0.375f * (float)kSize * (float)kSize);
++    for (int band = 0; band < SGVisualizerBands; band++) {
++        float sum = 0;
++        vDSP_sve(sg_power + sg_from[band], 1, &sum, sg_to[band] - sg_from[band]);
++        float level = sum > 0 ? 10 * log10f(sum * scale) : SGVisualizerFloor;
++        atomic_store_explicit(&sg_levels[band], fmaxf(SGVisualizerFloor, level), memory_order_relaxed);
++    }
++    atomic_fetch_add_explicit(&sg_generation, 1, memory_order_release);
++}
++
++void SGVisualizerSpectrumFeed(const float *samples, uint32_t count, double sampleRate) {
++    if (!samples || sampleRate <= 0 || !atomic_load_explicit(&sg_prepared, memory_order_acquire)) return;
++    if (sampleRate != sg_rate) setRate(sampleRate);
++    while (count) {
++        uint32_t run = count;
++        if (run > kSize - sg_at) run = kSize - sg_at;
++        if (run > kHop - sg_sinceLast) run = kHop - sg_sinceLast;
++        memcpy(sg_ring + sg_at, samples, run * sizeof(float));
++        samples += run;
++        count -= run;
++        sg_at = (sg_at + run) & (kSize - 1);
++        sg_sinceLast += run;
++        if (sg_filled < kSize) sg_filled += run;
++        if (sg_sinceLast == kHop) {
++            sg_sinceLast = 0;
++            // Not before the ring is full once: a window half of zeros would read a step in the sound.
++            if (sg_filled >= kSize) analyse();
++        }
++    }
++}
++
++uint64_t SGVisualizerSpectrumRead(float levels[SGVisualizerBands]) {
++    uint64_t generation = atomic_load_explicit(&sg_generation, memory_order_acquire);
++    for (int band = 0; band < SGVisualizerBands; band++) {
++        levels[band] = atomic_load_explicit(&sg_levels[band], memory_order_relaxed);
++    }
++    return generation;
 +}
 diff --git a/tweak/Sources/Shared/Flags/SGFlagList.m b/tweak/Sources/Shared/Flags/SGFlagList.m
 new file mode 100644
