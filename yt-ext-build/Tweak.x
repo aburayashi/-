@@ -26,10 +26,11 @@
 static UIWindow *yt_window;        // window currently hosting (either route)
 static UIView *yt_hostView;        // view inside yt_window that holds the layer
 static BOOL yt_sceneHosted;        // yt_window belongs to the system's scene
-static AVPlayerLayer *yt_layer;    // the layer currently hosted
+static CALayer *yt_layer;          // the layer currently hosted (player or sample-buffer)
 static CALayer *yt_homeSuperlayer; // where that layer normally lives
 static CGRect yt_homeFrame;
 static NSString *yt_homeGravity;
+static CGFloat yt_hostedAspect;    // width/height of the hosted layer at home (0 = fill)
 static NSTimer *yt_watchTimer;
 static NSMutableArray *yt_registrations; // every UISceneAccessoryRegistration made
 static __weak UIViewController *yt_lastHost; // host of the newest registration
@@ -37,7 +38,8 @@ static UIWindow *yt_buttonWindow;  // the floating toggle, on the phone
 static UIButton *yt_button;
 static int yt_sceneWaitTicks;      // ticks spent on, with video, without a scene
 static NSUInteger yt_diagScreens;  // UIScreen.screens.count, last tick
-static NSUInteger yt_diagPlayable; // layers with an item loaded, last tick
+static NSUInteger yt_diagPlayable; // AVPlayerLayers with an item loaded, last tick
+static NSUInteger yt_diagSBDL;     // AVSampleBufferDisplayLayers found, last tick
 
 static void YTWatchTick(void);
 
@@ -48,35 +50,58 @@ static UIScreen *YTExternalScreen(void) {
     return nil;
 }
 
-#pragma mark - player layer hunting
+#pragma mark - video layer hunting
 
-// Collect every AVPlayerLayer backed by a player, then pick the best
-// playable candidate (one with an item loaded): a playing one beats a
-// paused one, and the bigger on-screen area wins ties (the main player
-// beats feed previews and the miniplayer).
-static void YTCollectLayers(UIView *view, NSMutableArray<AVPlayerLayer *> *out) {
-    if ([view.layer isKindOfClass:AVPlayerLayer.class]) {
-        AVPlayerLayer *layer = (AVPlayerLayer *)view.layer;
-        if (layer.player) [out addObject:layer];
+// On-device diagnostics (v0.9, button showed "2/0" during playback)
+// proved the playing video is NOT an AVPlayerLayer: YouTube renders
+// many videos into an AVSampleBufferDisplayLayer fed by its own media
+// pipeline. So hunt both kinds. Any CALayer can be re-hosted, so the
+// sample-buffer layer is a perfectly good hosting target; it just has
+// no player to inspect, so size is the selection signal there.
+static NSArray<UIWindow *> *YTAppWindows(void) {
+    NSMutableArray<UIWindow *> *out = [NSMutableArray array];
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) continue;
+        UIWindowScene *windowScene = (UIWindowScene *)scene;
+        if (windowScene.screen != UIScreen.mainScreen) continue;
+        for (UIWindow *window in windowScene.windows) {
+            if (![out containsObject:window]) [out addObject:window];
+        }
     }
-    for (UIView *sub in view.subviews) YTCollectLayers(sub, out);
+    for (UIWindow *window in UIApplication.sharedApplication.windows) {
+        if (![out containsObject:window]) [out addObject:window];
+    }
+    return out;
 }
 
-static AVPlayerLayer *YTFindPlayerLayer(void) {
-    NSMutableArray<AVPlayerLayer *> *all = [NSMutableArray array];
-    for (UIWindow *window in UIApplication.sharedApplication.windows) {
-        if (window == yt_window) continue;
+static void YTCollectLayers(UIView *view, NSMutableArray<CALayer *> *playerLayers,
+                            NSMutableArray<CALayer *> *sampleLayers) {
+    CALayer *layer = view.layer;
+    if ([layer isKindOfClass:AVPlayerLayer.class]) {
+        if (((AVPlayerLayer *)layer).player) [playerLayers addObject:layer];
+    } else if ([layer isKindOfClass:NSClassFromString(@"AVSampleBufferDisplayLayer")]) {
+        [sampleLayers addObject:layer];
+    }
+    for (UIView *sub in view.subviews) YTCollectLayers(sub, playerLayers, sampleLayers);
+}
+
+static CALayer *YTFindLayer(void) {
+    NSMutableArray<CALayer *> *playerLayers = [NSMutableArray array];
+    NSMutableArray<CALayer *> *sampleLayers = [NSMutableArray array];
+    for (UIWindow *window in YTAppWindows()) {
+        if (window == yt_window || window == yt_buttonWindow) continue;
         if (window.screen && window.screen != UIScreen.mainScreen) continue;
-        YTCollectLayers(window, all);
+        YTCollectLayers(window, playerLayers, sampleLayers);
     }
-    NSMutableArray<AVPlayerLayer *> *candidates = [NSMutableArray array];
-    for (AVPlayerLayer *layer in all) {
-        if (layer.player.currentItem) [candidates addObject:layer];
-    }
-    yt_diagPlayable = candidates.count;
+    yt_diagSBDL = sampleLayers.count;
+
     AVPlayerLayer *best = nil;
     double bestScore = -1;
-    for (AVPlayerLayer *layer in candidates) {
+    NSUInteger playable = 0;
+    for (CALayer *candidate in playerLayers) {
+        AVPlayerLayer *layer = (AVPlayerLayer *)candidate;
+        if (!layer.player.currentItem) continue;
+        playable++;
         double score = CGRectGetWidth(layer.frame) * CGRectGetHeight(layer.frame);
         if (layer.player.timeControlStatus == AVPlayerTimeControlStatusPlaying) score += 1e9;
         if (layer.player.volume > 0) score += 1e6;
@@ -85,7 +110,22 @@ static AVPlayerLayer *YTFindPlayerLayer(void) {
             best = layer;
         }
     }
-    return best;
+    yt_diagPlayable = playable;
+    if (best) return best;
+
+    // No playable player layer: take the biggest sample-buffer layer —
+    // feed thumbnails are plain images, so one of these at player size
+    // is the playing video.
+    CALayer *bestSample = nil;
+    CGFloat bestArea = 10000; // ignore slivers
+    for (CALayer *layer in sampleLayers) {
+        CGFloat area = CGRectGetWidth(layer.frame) * CGRectGetHeight(layer.frame);
+        if (area > bestArea) {
+            bestArea = area;
+            bestSample = layer;
+        }
+    }
+    return bestSample;
 }
 
 #pragma mark - hosting
@@ -95,22 +135,49 @@ static void YTRestoreLayer(void) {
     [yt_layer removeFromSuperlayer];
     if (yt_homeSuperlayer) {
         yt_layer.frame = yt_homeFrame;
-        yt_layer.videoGravity = yt_homeGravity ?: AVLayerVideoGravityResizeAspect;
+        if ([yt_layer isKindOfClass:AVPlayerLayer.class]) {
+            ((AVPlayerLayer *)yt_layer).videoGravity = yt_homeGravity ?: AVLayerVideoGravityResizeAspect;
+        }
         [yt_homeSuperlayer addSublayer:yt_layer];
     }
     yt_layer = nil;
     yt_homeSuperlayer = nil;
+    yt_hostedAspect = 0;
 }
 
-static void YTHostLayer(AVPlayerLayer *layer) {
+// Player layers letterbox themselves via videoGravity; sample-buffer
+// layers fill whatever frame they get, so fit those by the aspect
+// ratio the layer had at home.
+static void YTFitLayer(void) {
+    if (!yt_layer || !yt_hostView) return;
+    if ([yt_layer isKindOfClass:AVPlayerLayer.class] || yt_hostedAspect <= 0) {
+        yt_layer.frame = yt_hostView.bounds;
+        return;
+    }
+    CGRect bounds = yt_hostView.bounds;
+    CGFloat width = CGRectGetWidth(bounds);
+    CGFloat height = width / yt_hostedAspect;
+    if (height > CGRectGetHeight(bounds)) {
+        height = CGRectGetHeight(bounds);
+        width = height * yt_hostedAspect;
+    }
+    yt_layer.frame = CGRectMake((CGRectGetWidth(bounds) - width) / 2,
+                                (CGRectGetHeight(bounds) - height) / 2, width, height);
+}
+
+static void YTHostLayer(CALayer *layer) {
     yt_homeSuperlayer = layer.superlayer;
     yt_homeFrame = layer.frame;
-    yt_homeGravity = layer.videoGravity;
+    yt_hostedAspect = CGRectGetHeight(layer.frame) > 0
+        ? CGRectGetWidth(layer.frame) / CGRectGetHeight(layer.frame) : 0;
+    if ([layer isKindOfClass:AVPlayerLayer.class]) {
+        yt_homeGravity = ((AVPlayerLayer *)layer).videoGravity;
+        ((AVPlayerLayer *)layer).videoGravity = AVLayerVideoGravityResizeAspect;
+    }
     [layer removeFromSuperlayer];
-    layer.videoGravity = AVLayerVideoGravityResizeAspect;
-    layer.frame = yt_hostView.bounds;
     [yt_hostView.layer addSublayer:layer];
     yt_layer = layer;
+    YTFitLayer();
 }
 
 static void YTClearWindow(void) {
@@ -284,10 +351,10 @@ static void YTUpdateButton(void) {
         return;
     }
     // While on, the title is a live diagnostic: screens seen / playable
-    // video layers found. "1/0" while a video plays means the hunt or
-    // the screen list is where the chain breaks.
-    NSString *title = [NSString stringWithFormat:@"%lu/%lu",
-                       (unsigned long)yt_diagScreens, (unsigned long)yt_diagPlayable];
+    // player layers / sample-buffer layers.
+    NSString *title = [NSString stringWithFormat:@"%lu/%lu/%lu",
+                       (unsigned long)yt_diagScreens, (unsigned long)yt_diagPlayable,
+                       (unsigned long)yt_diagSBDL];
     [yt_button setTitle:title forState:UIControlStateNormal];
     if (yt_layer) {
         yt_button.backgroundColor = [UIColor colorWithRed:0.10 green:0.65 blue:0.20 alpha:0.92];
@@ -365,7 +432,7 @@ static void YTWatchTickBody(void) {
         return;
     }
     YTReconcileRegistration();
-    AVPlayerLayer *layer = YTFindPlayerLayer();
+    CALayer *layer = YTFindLayer();
 
     if (yt_sceneHosted) {
         // Scene route is live; it owns the display.
@@ -375,7 +442,12 @@ static void YTWatchTickBody(void) {
             return;
         }
         if (yt_layer == layer) {
-            yt_layer.frame = yt_hostView.bounds;
+            // YouTube's own layout may try to take the layer back; if it
+            // left the host view, move it again.
+            if (yt_layer.superlayer != yt_hostView.layer) {
+                [yt_hostView.layer addSublayer:yt_layer];
+            }
+            YTFitLayer();
             return;
         }
         YTRestoreLayer();
@@ -393,7 +465,10 @@ static void YTWatchTickBody(void) {
     // iOS 26 SDK app like this one, that may be the honoured route.
     if (yt_window) { // screen route already up
         if (yt_layer == layer) {
-            yt_layer.frame = yt_hostView.bounds;
+            if (yt_layer.superlayer != yt_hostView.layer) {
+                [yt_hostView.layer addSublayer:yt_layer];
+            }
+            YTFitLayer();
             return;
         }
         YTClearWindow();
