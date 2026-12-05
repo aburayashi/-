@@ -667,10 +667,10 @@ index 0000000..bd2681e
 +uint64_t SGDSPOversamplerDropped(const SGDSPOversampler *oversampler);
 diff --git a/tweak/Sources/Shared/ExternalDisplay/ExternalDisplay.h b/tweak/Sources/Shared/ExternalDisplay/ExternalDisplay.h
 new file mode 100644
-index 0000000..01f3acc
+index 0000000..9e65855
 --- /dev/null
 +++ b/tweak/Sources/Shared/ExternalDisplay/ExternalDisplay.h
-@@ -0,0 +1,9 @@
+@@ -0,0 +1,18 @@
 +#import <UIKit/UIKit.h>
 +
 +// A big now playing view (artwork, title, artist, album, progress) shown on a
@@ -678,15 +678,25 @@ index 0000000..01f3acc
 +// Spotify itself never claims the external display, so without this the monitor
 +// shows the phone's screen with black bars around it.
 +#define SGKeyExternalDisplay @"spotifyglass.externalDisplay"
++#define SGKeyExternalDisplayStyle @"spotifyglass.externalDisplayStyle"
++
++// The now playing screen's look, picked on the settings page and read at
++// launch like the switch: the square artwork, or the artwork as the label
++// of a vinyl record that spins in the same place while the track plays.
++typedef NS_ENUM(NSInteger, SGExternalDisplayStyle) {
++    SGExternalDisplayStyleArtwork = 0,
++    SGExternalDisplayStyleVinyl = 1,
++};
 +
 +UIViewController *SGExternalDisplaySettingsPage(void);
 diff --git a/tweak/Sources/Shared/ExternalDisplay/ExternalDisplay.x b/tweak/Sources/Shared/ExternalDisplay/ExternalDisplay.x
 new file mode 100644
-index 0000000..73dccc0
+index 0000000..3359458
 --- /dev/null
 +++ b/tweak/Sources/Shared/ExternalDisplay/ExternalDisplay.x
-@@ -0,0 +1,425 @@
+@@ -0,0 +1,730 @@
 +#import <UIKit/UIKit.h>
++#import <CoreImage/CoreImage.h>
 +#import <objc/message.h>
 +#import "Core/SGCore.h"
 +#import "Shared/Player/PlayerState.h"
@@ -704,12 +714,85 @@ index 0000000..73dccc0
 +
 +#pragma mark - view
 +
++// The layout is the "C1b2" design chosen from rendered candidates: the
++// artwork sits on the left of a vivid, blurred wash of itself, the track
++// information runs down the right half, and a dark gradient shades the
++// right side so the text stays readable whatever the artwork's colours.
++// The progress bar takes a light blue accent with a white knob. All
++// sizes are proportions of the display, computed in layoutSubviews, so
++// the composition holds at any monitor resolution. The Vinyl style keeps
++// the whole composition and only swaps the square artwork for a record
++// whose label is the artwork, spinning while the track plays.
++
++// A rounded progress bar with a knob, which UIProgressView cannot draw.
++@interface SGProgressBarView : UIView
++@property (nonatomic) double progress;
++@end
++
++@implementation SGProgressBarView {
++    UIView *_trackView;
++    UIView *_fillView;
++    UIView *_knobView;
++}
++
++- (instancetype)initWithFrame:(CGRect)frame {
++    self = [super initWithFrame:frame];
++    if (!self) return nil;
++    _trackView = [UIView new];
++    _trackView.backgroundColor = [UIColor colorWithWhite:1 alpha:0.25];
++    _fillView = [UIView new];
++    _fillView.backgroundColor = [UIColor colorWithRed:0.667 green:0.863 blue:1.0 alpha:1.0];
++    _knobView = [UIView new];
++    _knobView.backgroundColor = UIColor.whiteColor;
++    _knobView.layer.shadowColor = UIColor.blackColor.CGColor;
++    _knobView.layer.shadowOpacity = 0.35;
++    _knobView.layer.shadowRadius = 3;
++    _knobView.layer.shadowOffset = CGSizeMake(0, 1);
++    [self addSubview:_trackView];
++    [self addSubview:_fillView];
++    [self addSubview:_knobView];
++    return self;
++}
++
++- (void)setProgress:(double)progress {
++    _progress = MAX(0, MIN(1, progress));
++    [self setNeedsLayout];
++}
++
++- (void)layoutSubviews {
++    [super layoutSubviews];
++    CGFloat height = CGRectGetHeight(self.bounds);
++    CGFloat width = CGRectGetWidth(self.bounds);
++    _trackView.frame = self.bounds;
++    _trackView.layer.cornerRadius = height / 2;
++    CGFloat fillWidth = width * (CGFloat)_progress;
++    _fillView.frame = CGRectMake(0, 0, MAX(height, fillWidth), height);
++    _fillView.layer.cornerRadius = height / 2;
++    CGFloat knob = MAX(12, MIN(22, height * 2.6));
++    _knobView.frame = CGRectMake(fillWidth - knob / 2, (height - knob) / 2, knob, knob);
++    _knobView.layer.cornerRadius = knob / 2;
++}
++
++@end
++
 +@interface SGExternalDisplayViewController : UIViewController <SGPlayerStateObserver>
++@property (nonatomic, strong) UIImageView *backgroundView;
++@property (nonatomic, strong) UIView *dimView;
++@property (nonatomic, strong) UIView *shadeView;
++@property (nonatomic, strong) CAGradientLayer *shadeLayer;
++@property (nonatomic) SGExternalDisplayStyle style;
++@property (nonatomic, strong) UIView *artworkShadowView;
 +@property (nonatomic, strong) UIImageView *artworkView;
++@property (nonatomic, strong) UIView *discShadowView;
++@property (nonatomic, strong) UIView *discView;
++@property (nonatomic, strong) UIImageView *discFaceView;
++@property (nonatomic, strong) UIImageView *labelView;
++@property (nonatomic, strong) UIView *spindleView;
++@property (nonatomic) CGFloat discFaceSize;
 +@property (nonatomic, strong) UILabel *titleLabel;
 +@property (nonatomic, strong) UILabel *artistLabel;
 +@property (nonatomic, strong) UILabel *albumLabel;
-+@property (nonatomic, strong) UIProgressView *progressView;
++@property (nonatomic, strong) SGProgressBarView *progressBar;
 +@property (nonatomic, strong) UILabel *elapsedLabel;
 +@property (nonatomic, strong) UILabel *totalLabel;
 +@property (nonatomic, strong) UILabel *pausedLabel;
@@ -747,6 +830,63 @@ index 0000000..73dccc0
 +    return nil;
 +}
 +
++// The vinyl style's disc face, drawn once per size: a near-black disc with
++// faint groove rings, brighter track separators and a soft diagonal sheen.
++// The label is a separate image view laid over it inside the rotating
++// container, so a track change swaps only the label's image and never
++// touches the disc or its spin.
++static UIImage *SGExternalDiscFaceImage(CGFloat size, CGFloat scale) {
++    if (size <= 0) return nil;
++    UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat defaultFormat];
++    format.scale = scale > 0 ? scale : 2;
++    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(size, size) format:format];
++    return [renderer imageWithActions:^(UIGraphicsImageRendererContext *rendererContext) {
++        CGContextRef context = rendererContext.CGContext;
++        CGRect disc = CGRectMake(0, 0, size, size);
++        CGContextAddEllipseInRect(context, disc);
++        CGContextClip(context);
++        [[UIColor colorWithWhite:0.05 alpha:1] setFill];
++        CGContextFillRect(context, disc);
++
++        CGFloat radius = size / 2;
++        CGFloat labelRadius = radius * 0.52;
++        CGContextSetLineWidth(context, 1);
++        CGContextSetStrokeColorWithColor(context, [UIColor colorWithWhite:1 alpha:0.05].CGColor);
++        for (CGFloat r = labelRadius + size * 0.012; r < radius - 1; r += size * 0.010) {
++            CGContextAddEllipseInRect(context, CGRectMake(radius - r, radius - r, r * 2, r * 2));
++            CGContextStrokePath(context);
++        }
++        CGContextSetLineWidth(context, 1.5);
++        CGContextSetStrokeColorWithColor(context, [UIColor colorWithWhite:1 alpha:0.10].CGColor);
++        for (NSNumber *fraction in @[@0.68, @0.80, @0.90]) {
++            CGFloat r = radius * fraction.doubleValue;
++            CGContextAddEllipseInRect(context, CGRectMake(radius - r, radius - r, r * 2, r * 2));
++            CGContextStrokePath(context);
++        }
++
++        // The sheen: one soft diagonal gradient band across the face.
++        CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
++        NSArray *colors = @[
++            (id)[UIColor colorWithWhite:1 alpha:0.13].CGColor,
++            (id)[UIColor colorWithWhite:1 alpha:0].CGColor,
++            (id)[UIColor colorWithWhite:1 alpha:0].CGColor,
++            (id)[UIColor colorWithWhite:1 alpha:0.05].CGColor,
++        ];
++        CGFloat locations[] = {0, 0.42, 0.62, 1};
++        CGGradientRef gradient = CGGradientCreateWithColors(space, (CFArrayRef)colors, locations);
++        if (gradient) {
++            CGContextDrawLinearGradient(context, gradient, CGPointMake(0, 0), CGPointMake(size, size), 0);
++            CGGradientRelease(gradient);
++        }
++        CGColorSpaceRelease(space);
++
++        CGContextSetLineWidth(context, 1);
++        CGContextSetStrokeColorWithColor(context, [UIColor colorWithWhite:1 alpha:0.25].CGColor);
++        CGContextAddEllipseInRect(context, CGRectInset(disc, 0.5, 0.5));
++        CGContextStrokePath(context);
++    }];
++}
++
 +@implementation SGExternalDisplayViewController
 +
 +- (void)viewDidLoad {
@@ -754,86 +894,220 @@ index 0000000..73dccc0
 +    self.view.backgroundColor = UIColor.blackColor;
 +    // Panes outside Spotify's stacks inherit the system's appearance; pin dark.
 +    self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
++    // Read once, like every switch: a style change applies on the restart
++    // the settings page already asks for.
++    self.style = (SGExternalDisplayStyle)SGInt(SGKeyExternalDisplayStyle, SGExternalDisplayStyleArtwork);
++
++    self.backgroundView = [UIImageView new];
++    self.backgroundView.contentMode = UIViewContentModeScaleAspectFill;
++    self.backgroundView.clipsToBounds = YES;
++    [self.view addSubview:self.backgroundView];
++
++    self.dimView = [UIView new];
++    self.dimView.backgroundColor = [UIColor colorWithWhite:0 alpha:0.22];
++    [self.view addSubview:self.dimView];
++
++    self.shadeLayer = [CAGradientLayer layer];
++    self.shadeLayer.startPoint = CGPointMake(0, 0.5);
++    self.shadeLayer.endPoint = CGPointMake(1, 0.5);
++    self.shadeLayer.colors = @[
++        (id)[UIColor colorWithWhite:0 alpha:0].CGColor,
++        (id)[UIColor colorWithWhite:0 alpha:0].CGColor,
++        (id)[UIColor colorWithWhite:0 alpha:0.51].CGColor,
++    ];
++    self.shadeLayer.locations = @[@0, @0.35, @1.0];
++    self.shadeView = [UIView new];
++    [self.shadeView.layer addSublayer:self.shadeLayer];
++    [self.view addSubview:self.shadeView];
++
++    self.artworkShadowView = [UIView new];
++    self.artworkShadowView.backgroundColor = UIColor.blackColor;
++    self.artworkShadowView.layer.shadowColor = UIColor.blackColor.CGColor;
++    self.artworkShadowView.layer.shadowOpacity = 0.55;
++    self.artworkShadowView.layer.shadowOffset = CGSizeMake(0, 8);
++    [self.view addSubview:self.artworkShadowView];
 +
 +    self.artworkView = [UIImageView new];
-+    self.artworkView.contentMode = UIViewContentModeScaleAspectFit;
-+    self.artworkView.layer.cornerRadius = 12;
++    self.artworkView.contentMode = UIViewContentModeScaleAspectFill;
 +    self.artworkView.layer.masksToBounds = YES;
++    [self.artworkShadowView addSubview:self.artworkView];
++
++    // The vinyl style: the same slot as the artwork, drawn as a record.
++    // The shadow view holds the disc's shape; the disc view inside it is
++    // what rotates, carrying the face, the label and the spindle dot.
++    BOOL vinyl = self.style == SGExternalDisplayStyleVinyl;
++    self.artworkShadowView.hidden = vinyl;
++
++    self.discShadowView = [UIView new];
++    self.discShadowView.backgroundColor = UIColor.blackColor;
++    self.discShadowView.layer.shadowColor = UIColor.blackColor.CGColor;
++    self.discShadowView.layer.shadowOpacity = 0.55;
++    self.discShadowView.layer.shadowOffset = CGSizeMake(0, 8);
++    self.discShadowView.hidden = !vinyl;
++    [self.view addSubview:self.discShadowView];
++
++    self.discView = [UIView new];
++    [self.discShadowView addSubview:self.discView];
++
++    self.discFaceView = [UIImageView new];
++    [self.discView addSubview:self.discFaceView];
++
++    self.labelView = [UIImageView new];
++    self.labelView.contentMode = UIViewContentModeScaleAspectFill;
++    self.labelView.layer.masksToBounds = YES;
++    self.labelView.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.2].CGColor;
++    self.labelView.layer.borderWidth = 1;
++    [self.discView addSubview:self.labelView];
++
++    self.spindleView = [UIView new];
++    self.spindleView.backgroundColor = [UIColor colorWithWhite:0.9 alpha:1];
++    [self.discView addSubview:self.spindleView];
 +
 +    self.titleLabel = [UILabel new];
-+    self.titleLabel.font = [UIFont boldSystemFontOfSize:36];
 +    self.titleLabel.textColor = UIColor.whiteColor;
-+    self.titleLabel.textAlignment = NSTextAlignmentCenter;
 +    self.titleLabel.numberOfLines = 2;
++    [self.view addSubview:self.titleLabel];
 +
 +    self.artistLabel = [UILabel new];
-+    self.artistLabel.font = [UIFont systemFontOfSize:26];
-+    self.artistLabel.textColor = [UIColor colorWithWhite:1 alpha:0.75];
-+    self.artistLabel.textAlignment = NSTextAlignmentCenter;
++    self.artistLabel.textColor = [UIColor colorWithWhite:1 alpha:0.78];
 +    self.artistLabel.numberOfLines = 1;
++    [self.view addSubview:self.artistLabel];
 +
 +    self.albumLabel = [UILabel new];
-+    self.albumLabel.font = [UIFont systemFontOfSize:21];
-+    self.albumLabel.textColor = [UIColor colorWithWhite:1 alpha:0.5];
-+    self.albumLabel.textAlignment = NSTextAlignmentCenter;
++    self.albumLabel.textColor = [UIColor colorWithWhite:1 alpha:0.55];
 +    self.albumLabel.numberOfLines = 1;
++    [self.view addSubview:self.albumLabel];
 +
 +    self.pausedLabel = [UILabel new];
-+    self.pausedLabel.font = [UIFont systemFontOfSize:19];
 +    self.pausedLabel.textColor = [UIColor colorWithWhite:1 alpha:0.6];
-+    self.pausedLabel.textAlignment = NSTextAlignmentCenter;
 +    self.pausedLabel.text = @"Paused";
 +    self.pausedLabel.hidden = YES;
++    [self.view addSubview:self.pausedLabel];
 +
-+    self.progressView = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
-+    self.progressView.progressTintColor = UIColor.whiteColor;
-+    self.progressView.trackTintColor = [UIColor colorWithWhite:1 alpha:0.25];
-+    self.progressView.transform = CGAffineTransformMakeScale(1, 2.5);
++    self.progressBar = [SGProgressBarView new];
++    [self.view addSubview:self.progressBar];
 +
 +    self.elapsedLabel = [UILabel new];
-+    self.elapsedLabel.font = [UIFont monospacedDigitSystemFontOfSize:16 weight:UIFontWeightRegular];
-+    self.elapsedLabel.textColor = [UIColor colorWithWhite:1 alpha:0.6];
++    self.elapsedLabel.textColor = [UIColor colorWithWhite:1 alpha:0.67];
 +    self.elapsedLabel.text = @"0:00";
++    [self.view addSubview:self.elapsedLabel];
 +
 +    self.totalLabel = [UILabel new];
-+    self.totalLabel.font = [UIFont monospacedDigitSystemFontOfSize:16 weight:UIFontWeightRegular];
-+    self.totalLabel.textColor = [UIColor colorWithWhite:1 alpha:0.6];
++    self.totalLabel.textColor = [UIColor colorWithWhite:1 alpha:0.67];
 +    self.totalLabel.textAlignment = NSTextAlignmentRight;
 +    self.totalLabel.text = @"0:00";
-+
-+    UIStackView *timeRow = [[UIStackView alloc] initWithArrangedSubviews:@[self.elapsedLabel, self.totalLabel]];
-+    timeRow.axis = UILayoutConstraintAxisHorizontal;
-+    timeRow.distribution = UIStackViewDistributionFill;
-+
-+    UIStackView *progressStack = [[UIStackView alloc] initWithArrangedSubviews:@[self.progressView, timeRow]];
-+    progressStack.axis = UILayoutConstraintAxisVertical;
-+    progressStack.spacing = 10;
-+
-+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[
-+        self.artworkView, self.titleLabel, self.artistLabel, self.albumLabel, progressStack, self.pausedLabel,
-+    ]];
-+    stack.axis = UILayoutConstraintAxisVertical;
-+    stack.alignment = UIStackViewAlignmentCenter;
-+    stack.spacing = 14;
-+    stack.translatesAutoresizingMaskIntoConstraints = NO;
-+    [self.view addSubview:stack];
-+
-+    [NSLayoutConstraint activateConstraints:@[
-+        [stack.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
-+        [stack.centerYAnchor constraintEqualToAnchor:self.view.centerYAnchor],
-+        [stack.widthAnchor constraintLessThanOrEqualToAnchor:self.view.widthAnchor multiplier:0.84],
-+        [stack.heightAnchor constraintLessThanOrEqualToAnchor:self.view.heightAnchor multiplier:0.92],
-+        [self.artworkView.heightAnchor constraintEqualToAnchor:self.view.heightAnchor multiplier:0.5],
-+        [self.artworkView.widthAnchor constraintEqualToAnchor:self.artworkView.heightAnchor],
-+        [progressStack.widthAnchor constraintEqualToAnchor:stack.widthAnchor multiplier:0.8],
-+    ]];
++    [self.view addSubview:self.totalLabel];
 +
 +    SGAddPlayerStateObserver(self);
 +    [self refresh];
 +}
 +
++// Everything is placed by proportion of the display's size, following
++// the candidate composition: artwork 64% of the height on the left,
++// information from the horizontal midpoint, progress at 65% height.
++- (void)viewDidLayoutSubviews {
++    [super viewDidLayoutSubviews];
++    CGFloat W = CGRectGetWidth(self.view.bounds);
++    CGFloat H = CGRectGetHeight(self.view.bounds);
++    if (W <= 0 || H <= 0) return;
++
++    self.backgroundView.frame = self.view.bounds;
++    self.dimView.frame = self.view.bounds;
++    self.shadeView.frame = self.view.bounds;
++    self.shadeLayer.frame = self.view.bounds;
++
++    self.titleLabel.font = [UIFont boldSystemFontOfSize:H * 0.064];
++    self.artistLabel.font = [UIFont systemFontOfSize:H * 0.044];
++    self.albumLabel.font = [UIFont systemFontOfSize:H * 0.032];
++    self.pausedLabel.font = [UIFont systemFontOfSize:H * 0.027];
++    UIFont *timeFont = [UIFont monospacedDigitSystemFontOfSize:H * 0.024 weight:UIFontWeightRegular];
++    self.elapsedLabel.font = timeFont;
++    self.totalLabel.font = timeFont;
++
++    CGFloat art = H * 0.64;
++    if (self.style == SGExternalDisplayStyleVinyl) {
++        // The record takes the artwork's exact slot and size.
++        self.discShadowView.frame = CGRectMake(W * 0.078, (H - art) / 2, art, art);
++        self.discShadowView.layer.cornerRadius = art / 2;
++        self.discShadowView.layer.shadowRadius = H * 0.03;
++        self.discView.frame = self.discShadowView.bounds;
++        self.discFaceView.frame = self.discView.bounds;
++        if (fabs(self.discFaceSize - art) > 0.5) {
++            self.discFaceSize = art;
++            CGFloat scale = self.view.window.screen.scale;
++            if (scale <= 0) scale = UIScreen.mainScreen.scale;
++            self.discFaceView.image = SGExternalDiscFaceImage(art, scale);
++        }
++        CGFloat label = art * 0.52;
++        self.labelView.frame = CGRectMake((art - label) / 2, (art - label) / 2, label, label);
++        self.labelView.layer.cornerRadius = label / 2;
++        CGFloat spindle = MAX(8, art * 0.035);
++        self.spindleView.frame = CGRectMake((art - spindle) / 2, (art - spindle) / 2, spindle, spindle);
++        self.spindleView.layer.cornerRadius = spindle / 2;
++    } else {
++        self.artworkShadowView.frame = CGRectMake(W * 0.078, (H - art) / 2, art, art);
++        self.artworkShadowView.layer.cornerRadius = art * 0.052;
++        self.artworkShadowView.layer.shadowRadius = H * 0.03;
++        self.artworkView.frame = self.artworkShadowView.bounds;
++        self.artworkView.layer.cornerRadius = art * 0.052;
++    }
++
++    CGFloat infoX = W * 0.50;
++    CGFloat infoW = W * 0.47;
++    CGFloat y = H * 0.24;
++    for (UILabel *label in @[self.titleLabel, self.artistLabel, self.albumLabel, self.pausedLabel]) {
++        if (label.hidden) continue;
++        CGSize size = [label sizeThatFits:CGSizeMake(infoW, H * 0.25)];
++        label.frame = CGRectMake(infoX, y, infoW, size.height);
++        y += size.height + H * 0.014;
++    }
++
++    CGFloat barY = H * 0.653;
++    CGFloat barH = MAX(5, H * 0.01);
++    self.progressBar.frame = CGRectMake(infoX, barY, W * 0.42, barH);
++    CGFloat timeY = barY + barH + H * 0.012;
++    CGSize elapsed = [self.elapsedLabel sizeThatFits:CGSizeMake(W * 0.2, H * 0.05)];
++    self.elapsedLabel.frame = CGRectMake(infoX, timeY, elapsed.width, elapsed.height);
++    self.totalLabel.frame = CGRectMake(infoX, timeY, W * 0.42, elapsed.height);
++}
++
 +- (void)playerStateDidChange:(SPTPlayerState *)state {
 +    [self refresh];
++}
++
++static NSString *const SGDiscSpinAnimationKey = @"sg.externalDisplay.spin";
++
++// The record turns while the track plays, one revolution every twelve
++// seconds. Pausing freezes it in place through the layer's speed and
++// timeOffset rather than removing the animation, so the disc holds its
++// angle while paused and picks up from the same angle on resume.
++- (void)setDiscSpinning:(BOOL)spinning {
++    if (self.style != SGExternalDisplayStyleVinyl) return;
++    CALayer *layer = self.discView.layer;
++    CABasicAnimation *spin = (CABasicAnimation *)[layer animationForKey:SGDiscSpinAnimationKey];
++    if (spinning) {
++        if (!spin) {
++            CABasicAnimation *animation = [CABasicAnimation animationWithKeyPath:@"transform.rotation.z"];
++            animation.fromValue = @0;
++            animation.toValue = @(2 * M_PI);
++            animation.duration = 12;
++            animation.repeatCount = HUGE_VALF;
++            animation.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear];
++            layer.speed = 1;
++            layer.timeOffset = 0;
++            layer.beginTime = 0;
++            [layer addAnimation:animation forKey:SGDiscSpinAnimationKey];
++        } else if (layer.speed == 0) {
++            CFTimeInterval frozen = layer.timeOffset;
++            layer.speed = 1;
++            layer.timeOffset = 0;
++            layer.beginTime = 0;
++            layer.beginTime = [layer convertTime:CACurrentMediaTime() fromLayer:nil] - frozen;
++        }
++    } else if (spin && layer.speed != 0) {
++        layer.timeOffset = [layer convertTime:CACurrentMediaTime() fromLayer:nil];
++        layer.speed = 0;
++    }
 +}
 +
 +- (void)refresh {
@@ -848,10 +1122,12 @@ index 0000000..73dccc0
 +        self.artistLabel.text = @"Nothing playing";
 +        self.albumLabel.text = nil;
 +        self.pausedLabel.hidden = YES;
-+        self.progressView.progress = 0;
++        self.progressBar.progress = 0;
 +        self.elapsedLabel.text = @"0:00";
 +        self.totalLabel.text = @"0:00";
 +        [self setArtworkURL:nil];
++        [self setDiscSpinning:NO];
++        [self.view setNeedsLayout];
 +        return;
 +    }
 +
@@ -860,23 +1136,51 @@ index 0000000..73dccc0
 +    id album = track.metadata[@"album_title"];
 +    self.albumLabel.text = [album isKindOfClass:NSString.class] ? album : nil;
 +    self.pausedLabel.hidden = !state.isPaused;
++    [self setDiscSpinning:!state.isPaused];
 +
 +    // state.position already runs on while playing; paused states sit at
 +    // positionAsOfTimestamp. Same reading as the now playing bar's.
 +    double position = state.isPaused ? state.positionAsOfTimestamp : state.position;
 +    if (position < 0) position = 0;
 +    if (state.duration > 0 && position > state.duration) position = state.duration;
-+    self.progressView.progress = state.duration > 0 ? (float)(position / state.duration) : 0;
++    self.progressBar.progress = state.duration > 0 ? position / state.duration : 0;
 +    self.elapsedLabel.text = SGTimeString(position);
 +    self.totalLabel.text = SGTimeString(state.duration);
 +
 +    [self setArtworkURL:SGExternalArtworkURL(track)];
++    [self.view setNeedsLayout];
++}
++
++// The background wash: the artwork itself, colours pushed up and
++// heavily blurred. Clamp first so the blur does not grow transparent
++// edges, and crop back to the artwork's own extent afterwards.
++static UIImage *SGExternalBackgroundImage(UIImage *image) {
++    CIImage *input = [CIImage imageWithCGImage:image.CGImage];
++    if (!input) return nil;
++    CIImage *clamped = [input imageByApplyingFilter:@"CIAffineClamp"
++                              withInputParameters:@{@"inputTransform":
++                                  [NSValue valueWithCGAffineTransform:CGAffineTransformIdentity]}];
++    CIImage *vivid = [clamped imageByApplyingFilter:@"CIColorControls"
++                              withInputParameters:@{@"inputSaturation": @1.55}];
++    CGFloat radius = MAX(image.size.width, image.size.height) * 0.045;
++    CIImage *blurred = [vivid imageByApplyingFilter:@"CIGaussianBlur"
++                              withInputParameters:@{@"inputRadius": @(radius)}];
++    static CIContext *context;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{ context = [CIContext contextWithOptions:nil]; });
++    CGImageRef cg = [context createCGImage:blurred fromRect:input.extent];
++    if (!cg) return nil;
++    UIImage *result = [UIImage imageWithCGImage:cg scale:image.scale orientation:image.imageOrientation];
++    CGImageRelease(cg);
++    return result;
 +}
 +
 +- (void)setArtworkURL:(NSString *)urlString {
 +    if ([urlString isEqualToString:self.artworkURLString]) return;
 +    self.artworkURLString = urlString;
 +    self.artworkView.image = nil;
++    self.labelView.image = nil;
++    self.backgroundView.image = nil;
 +    if (!urlString.length) return;
 +    NSURL *url = [NSURL URLWithString:urlString];
 +    if (!url) return;
@@ -887,7 +1191,17 @@ index 0000000..73dccc0
 +        if (!image) return;
 +        dispatch_async(dispatch_get_main_queue(), ^{
 +            // A slow load for an earlier track must not land on the new one.
-+            if ([self.artworkURLString isEqualToString:urlString]) self.artworkView.image = image;
++            if ([self.artworkURLString isEqualToString:urlString]) {
++                self.artworkView.image = image;
++                self.labelView.image = image;
++            }
++        });
++        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
++            UIImage *background = SGExternalBackgroundImage(image);
++            if (!background) return;
++            dispatch_async(dispatch_get_main_queue(), ^{
++                if ([self.artworkURLString isEqualToString:urlString]) self.backgroundView.image = background;
++            });
 +        });
 +    }] resume];
 +}
@@ -1113,11 +1427,12 @@ index 0000000..73dccc0
 +#pragma clang diagnostic pop
 diff --git a/tweak/Sources/Shared/ExternalDisplay/ExternalDisplaySettings.m b/tweak/Sources/Shared/ExternalDisplay/ExternalDisplaySettings.m
 new file mode 100644
-index 0000000..30ef5af
+index 0000000..30cc626
 --- /dev/null
 +++ b/tweak/Sources/Shared/ExternalDisplay/ExternalDisplaySettings.m
-@@ -0,0 +1,12 @@
-+// The external display's settings: one switch, read at launch like the rest.
+@@ -0,0 +1,14 @@
++// The external display's settings: the switch and the look, read at launch
++// like the rest.
 +#import "Core/SGCore.h"
 +#import "Settings/SGModPage.h"
 +#import "ExternalDisplay.h"
@@ -1126,6 +1441,7 @@ index 0000000..30ef5af
 +    return [[SGModPage alloc] initWithTitle:@"External display" intro:SGRestartNote sections:@[
 +        SGSection(nil, @[
 +            SGSwitchRow(@"Now playing screen", @"Artwork, title and progress on a connected monitor or TV instead of the mirrored phone screen", SGKeyExternalDisplay),
++            SGChoiceRow(@"Style", @"Artwork shows the square cover; Vinyl makes it the label of a record that spins while the track plays", SGKeyExternalDisplayStyle, @[@"Artwork", @"Vinyl"], SGExternalDisplayStyleArtwork),
 +        ]),
 +    ] footer:@"Shows while a display is connected by cable. Playback is still controlled on the phone."];
 +}
