@@ -4,21 +4,30 @@
 
 // Full-screen video on a wired external display for the YouTube app.
 //
-// Facts established on device and from the two apps' bundles:
-// - YouTube 21.15.5 is built with the iOS 26.2 SDK and has NO scene
-//   manifest (app-delegate lifecycle), so the iOS 27 scene-accessory
-//   gate that Spotify 9.1.90 (iOS 27 SDK) sits behind may not be the
-//   route this app honours at all.
-// - The accessory route connected exactly once (the first attempt, in
-//   v0.2) and never again in any later version, whatever the automation
-//   around the registration did. The UIScreen route was never cleanly
-//   tested on this app (v0.1's result was never reported).
-// So this version runs BOTH routes behind the user's TV toggle and,
-// instead of guessing further, reports the chain's state on the toggle
-// button itself: grey "TV" = off, red "TV" = on, waiting for the
-// system, orange = external scene connected, green = video is up on
-// the monitor. Whichever route the system honours wins; the scene
-// route is preferred when both are live.
+// v0.16 note: the video processing is the device-confirmed v0.12 form,
+// restored verbatim in behaviour after the v0.14 rewrite left the
+// monitor black. The only change from v0.12 is the toggle's home: the
+// floating button is gone (the user found it in the way) and the
+// switch now sits at the bottom of YouTube's own settings screen.
+//
+// Established facts:
+// - YouTube renders most videos into an AVSampleBufferDisplayLayer fed
+//   by its own media pipeline, NOT an AVPlayerLayer (v0.9 diagnostics
+//   showed "2 screens / 0 player layers" during playback). Both kinds
+//   of layer are hunted; any CALayer can be re-hosted.
+// - The layer is moved into a window on the external screen at its
+//   native size; the hosted layer fills the host exactly (v0.11), so
+//   the picture fills the monitor with no mirror bars. The phone keeps
+//   the controls; its video area goes black.
+// - Once hosted, the layer stays hosted across ticks (the hunt cannot
+//   see it inside the host window) and is refitted while it remains in
+//   the host view (v0.11).
+// - The app resets the layer's frame to phone size at every video
+//   start, so a KVO watcher corrects the frame in the same runloop
+//   pass, before it is ever drawn (v0.12).
+// - The iOS 27 scene-accessory route stays armed with a short grace
+//   period; if the system connects the external scene, its delegate
+//   takes over from the screen window.
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -30,18 +39,16 @@ static CALayer *yt_layer;          // the layer currently hosted (player or samp
 static CALayer *yt_homeSuperlayer; // where that layer normally lives
 static CGRect yt_homeFrame;
 static NSString *yt_homeGravity;
-static CGFloat yt_hostedAspect;    // width/height of the hosted layer at home (0 = fill)
 static NSTimer *yt_watchTimer;
 static NSMutableArray *yt_registrations; // every UISceneAccessoryRegistration made
 static __weak UIViewController *yt_lastHost; // host of the newest registration
-static UIWindow *yt_buttonWindow;  // the floating toggle, on the phone
-static UIButton *yt_button;
 static int yt_sceneWaitTicks;      // ticks spent on, with video, without a scene
-static NSUInteger yt_diagScreens;  // UIScreen.screens.count, last tick
-static NSUInteger yt_diagPlayable; // AVPlayerLayers with an item loaded, last tick
-static NSUInteger yt_diagSBDL;     // AVSampleBufferDisplayLayers found, last tick
+static BOOL yt_fitting;            // re-entrancy guard for our own frame sets
 
 static void YTWatchTick(void);
+static void YTFitLayer(void);
+static void YTRefitFromKVO(void);
+static void YTReconcileRegistration(void);
 
 static UIScreen *YTExternalScreen(void) {
     for (UIScreen *screen in UIScreen.screens) {
@@ -50,14 +57,47 @@ static UIScreen *YTExternalScreen(void) {
     return nil;
 }
 
+#pragma mark - instant refit (KVO)
+
+// The app resets the hosted layer's frame to phone size when a video
+// starts; the 1-second tick used to leave the picture small in the
+// monitor's top-left corner for up to a second. Watching the layer's
+// bounds/position and correcting inside the same runloop pass removes
+// that window entirely.
+static void *YTFrameContext = &YTFrameContext;
+
+@interface YTFrameObserver : NSObject
+@end
+
+@implementation YTFrameObserver
+
+- (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object
+                        change:(NSDictionary *)change context:(void *)context {
+    if (context == YTFrameContext) {
+        YTRefitFromKVO();
+    } else {
+        [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
+    }
+}
+
+@end
+
+static YTFrameObserver *yt_frameObserver;
+
+static void YTObserveLayer(CALayer *layer) {
+    if (!yt_frameObserver) yt_frameObserver = [YTFrameObserver new];
+    [layer addObserver:yt_frameObserver forKeyPath:@"bounds" options:0 context:YTFrameContext];
+    [layer addObserver:yt_frameObserver forKeyPath:@"position" options:0 context:YTFrameContext];
+}
+
+static void YTUnobserveLayer(CALayer *layer) {
+    if (!yt_frameObserver) return;
+    [layer removeObserver:yt_frameObserver forKeyPath:@"bounds" context:YTFrameContext];
+    [layer removeObserver:yt_frameObserver forKeyPath:@"position" context:YTFrameContext];
+}
+
 #pragma mark - video layer hunting
 
-// On-device diagnostics (v0.9, button showed "2/0" during playback)
-// proved the playing video is NOT an AVPlayerLayer: YouTube renders
-// many videos into an AVSampleBufferDisplayLayer fed by its own media
-// pipeline. So hunt both kinds. Any CALayer can be re-hosted, so the
-// sample-buffer layer is a perfectly good hosting target; it just has
-// no player to inspect, so size is the selection signal there.
 static NSArray<UIWindow *> *YTAppWindows(void) {
     NSMutableArray<UIWindow *> *out = [NSMutableArray array];
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
@@ -89,19 +129,18 @@ static CALayer *YTFindLayer(void) {
     NSMutableArray<CALayer *> *playerLayers = [NSMutableArray array];
     NSMutableArray<CALayer *> *sampleLayers = [NSMutableArray array];
     for (UIWindow *window in YTAppWindows()) {
-        if (window == yt_window || window == yt_buttonWindow) continue;
+        if (window == yt_window) continue;
         if (window.screen && window.screen != UIScreen.mainScreen) continue;
         YTCollectLayers(window, playerLayers, sampleLayers);
     }
-    yt_diagSBDL = sampleLayers.count;
 
+    // A playable player layer wins: playing beats paused, then the
+    // bigger on-screen area (main player over previews/miniplayer).
     AVPlayerLayer *best = nil;
     double bestScore = -1;
-    NSUInteger playable = 0;
     for (CALayer *candidate in playerLayers) {
         AVPlayerLayer *layer = (AVPlayerLayer *)candidate;
         if (!layer.player.currentItem) continue;
-        playable++;
         double score = CGRectGetWidth(layer.frame) * CGRectGetHeight(layer.frame);
         if (layer.player.timeControlStatus == AVPlayerTimeControlStatusPlaying) score += 1e9;
         if (layer.player.volume > 0) score += 1e6;
@@ -110,7 +149,6 @@ static CALayer *YTFindLayer(void) {
             best = layer;
         }
     }
-    yt_diagPlayable = playable;
     if (best) return best;
 
     // No playable player layer: take the biggest sample-buffer layer —
@@ -132,6 +170,7 @@ static CALayer *YTFindLayer(void) {
 
 static void YTRestoreLayer(void) {
     if (!yt_layer) return;
+    YTUnobserveLayer(yt_layer);
     [yt_layer removeFromSuperlayer];
     if (yt_homeSuperlayer) {
         yt_layer.frame = yt_homeFrame;
@@ -142,34 +181,27 @@ static void YTRestoreLayer(void) {
     }
     yt_layer = nil;
     yt_homeSuperlayer = nil;
-    yt_hostedAspect = 0;
 }
 
-// Player layers letterbox themselves via videoGravity; sample-buffer
-// layers fill whatever frame they get, so fit those by the aspect
-// ratio the layer had at home.
+// The hosted layer fills the host exactly. (Aspect-fitting it, as
+// v0.10 did, only ever shrank the picture into the middle of the
+// monitor with bars on all four sides.)
 static void YTFitLayer(void) {
     if (!yt_layer || !yt_hostView) return;
-    if ([yt_layer isKindOfClass:AVPlayerLayer.class] || yt_hostedAspect <= 0) {
-        yt_layer.frame = yt_hostView.bounds;
-        return;
-    }
-    CGRect bounds = yt_hostView.bounds;
-    CGFloat width = CGRectGetWidth(bounds);
-    CGFloat height = width / yt_hostedAspect;
-    if (height > CGRectGetHeight(bounds)) {
-        height = CGRectGetHeight(bounds);
-        width = height * yt_hostedAspect;
-    }
-    yt_layer.frame = CGRectMake((CGRectGetWidth(bounds) - width) / 2,
-                                (CGRectGetHeight(bounds) - height) / 2, width, height);
+    yt_fitting = YES;
+    yt_layer.frame = yt_hostView.bounds;
+    yt_fitting = NO;
+}
+
+static void YTRefitFromKVO(void) {
+    if (yt_fitting || !yt_layer || !yt_hostView) return;
+    if (yt_layer.superlayer != yt_hostView.layer) return;
+    if (!CGRectEqualToRect(yt_layer.frame, yt_hostView.bounds)) YTFitLayer();
 }
 
 static void YTHostLayer(CALayer *layer) {
     yt_homeSuperlayer = layer.superlayer;
     yt_homeFrame = layer.frame;
-    yt_hostedAspect = CGRectGetHeight(layer.frame) > 0
-        ? CGRectGetWidth(layer.frame) / CGRectGetHeight(layer.frame) : 0;
     if ([layer isKindOfClass:AVPlayerLayer.class]) {
         yt_homeGravity = ((AVPlayerLayer *)layer).videoGravity;
         ((AVPlayerLayer *)layer).videoGravity = AVLayerVideoGravityResizeAspect;
@@ -178,6 +210,7 @@ static void YTHostLayer(CALayer *layer) {
     [yt_hostView.layer addSublayer:layer];
     yt_layer = layer;
     YTFitLayer();
+    YTObserveLayer(layer);
 }
 
 static void YTClearWindow(void) {
@@ -269,31 +302,53 @@ static BOOL YTPersistedOn(void) {
     return [[NSUserDefaults standardUserDefaults] boolForKey:@"yt.externalDisplay.enabled"];
 }
 
-// A view controller in the app's own main interface to hang a
-// registration on: the topmost presented controller of the app's main
-// window. Never the tweak's own button window. Apple's rule is that the
-// system presents the registration belonging to the topmost, most
-// recently presented view controller, so the registration follows the
-// interface as it changes.
-static UIViewController *YTBestHostController(void) {
-    UIWindow *bestWindow = UIApplication.sharedApplication.keyWindow;
-    if (!bestWindow || bestWindow == yt_buttonWindow || !bestWindow.rootViewController) {
-        bestWindow = nil;
-        CGFloat bestArea = 0;
-        for (UIWindow *window in UIApplication.sharedApplication.windows) {
-            if (window == yt_buttonWindow) continue;
-            if (window.screen && window.screen != UIScreen.mainScreen) continue;
-            if (!window.rootViewController) continue;
-            CGFloat area = CGRectGetWidth(window.bounds) * CGRectGetHeight(window.bounds);
-            if (area > bestArea) {
-                bestArea = area;
-                bestWindow = window;
-            }
+// The app's main window: the key window when it belongs to the app's
+// own interface, else the largest main-screen window with a root.
+static UIWindow *YTMainWindow(void) {
+    UIWindow *window = UIApplication.sharedApplication.keyWindow;
+    if (window && window.rootViewController &&
+        (!window.screen || window.screen == UIScreen.mainScreen)) return window;
+    UIWindow *best = nil;
+    CGFloat bestArea = 0;
+    for (UIWindow *candidate in UIApplication.sharedApplication.windows) {
+        if (candidate.screen && candidate.screen != UIScreen.mainScreen) continue;
+        if (!candidate.rootViewController) continue;
+        CGFloat area = CGRectGetWidth(candidate.bounds) * CGRectGetHeight(candidate.bounds);
+        if (area > bestArea) {
+            bestArea = area;
+            best = candidate;
         }
     }
-    UIViewController *host = bestWindow.rootViewController;
+    return best;
+}
+
+// The topmost presented controller of the main window (v0.12 form;
+// the registration belongs to the topmost presented controller).
+static UIViewController *YTBestHostController(void) {
+    UIWindow *window = YTMainWindow();
+    UIViewController *host = window.rootViewController;
     while (host.presentedViewController) host = host.presentedViewController;
     return host;
+}
+
+// The actually-visible controller: like the above, but also descends
+// into navigation stacks and tab bars. YouTube pushes its settings
+// screen onto a navigation stack rather than presenting it, which is
+// why the v0.14 settings switch (presented-only walk) never appeared.
+static UIViewController *YTTopViewController(void) {
+    UIViewController *top = YTMainWindow().rootViewController;
+    for (;;) {
+        if (top.presentedViewController) {
+            top = top.presentedViewController;
+        } else if ([top isKindOfClass:UINavigationController.class]) {
+            top = ((UINavigationController *)top).visibleViewController;
+        } else if ([top isKindOfClass:UITabBarController.class]) {
+            top = ((UITabBarController *)top).selectedViewController;
+        } else {
+            return top;
+        }
+        if (!top) return nil;
+    }
 }
 
 static void YTRegisterOnHost(UIViewController *host) {
@@ -319,10 +374,11 @@ static void YTRegisterOnHost(UIViewController *host) {
     yt_lastHost = host;
 }
 
-// Registrations are per view controller and coexist; the system presents
-// the one on the topmost presented controller. While the toggle is on,
-// the current topmost controller must carry an enabled registration.
-// While off, disable everything made so far and forget it.
+// Registrations are per view controller and coexist; the system
+// presents the one on the topmost presented controller. While the
+// toggle is on, the current topmost controller must carry an enabled
+// registration. While off, disable everything made so far and forget
+// it.
 static void YTReconcileRegistration(void) {
     if (!YTPersistedOn()) {
         if (yt_registrations.count) {
@@ -341,97 +397,97 @@ static void YTReconcileRegistration(void) {
     if (host && host != yt_lastHost) YTRegisterOnHost(host);
 }
 
-#pragma mark - floating toggle (also the status readout)
+#pragma mark - settings switch
 
-static void YTUpdateButton(void) {
-    if (!yt_button) return;
-    if (!YTPersistedOn()) {
-        yt_button.backgroundColor = [UIColor colorWithWhite:0.10 alpha:0.62];
-        [yt_button setTitle:@"TV" forState:UIControlStateNormal];
-        return;
-    }
-    // While on, the title is a live diagnostic: screens seen / playable
-    // player layers / sample-buffer layers.
-    NSString *title = [NSString stringWithFormat:@"%lu/%lu/%lu",
-                       (unsigned long)yt_diagScreens, (unsigned long)yt_diagPlayable,
-                       (unsigned long)yt_diagSBDL];
-    [yt_button setTitle:title forState:UIControlStateNormal];
-    if (yt_layer) {
-        yt_button.backgroundColor = [UIColor colorWithRed:0.10 green:0.65 blue:0.20 alpha:0.92];
-    } else if (yt_sceneHosted) {
-        yt_button.backgroundColor = [UIColor colorWithRed:0.95 green:0.55 blue:0.10 alpha:0.92];
-    } else {
-        yt_button.backgroundColor = [UIColor colorWithRed:0.90 green:0.12 blue:0.12 alpha:0.92];
-    }
-}
+// No floating button (the user found it in the way): whenever a
+// settings screen is the visible interface, a slim bar with the on/off
+// switch is pinned to the bottom of that screen. Detection is generic
+// — any visible view controller whose class name contains "Settings" —
+// because YouTube's settings are assembled from section controllers
+// whose exact host class varies by version.
+static const NSInteger YTSettingsBarTag = 0xED1501;
+static const NSInteger YTSettingsSwitchTag = 0xED1502;
 
-@interface YTButtonController : UIViewController
+@interface YTSettingsSwitchHandler : NSObject
 @end
 
-@implementation YTButtonController
+@implementation YTSettingsSwitchHandler
 
-- (void)viewDidLoad {
-    [super viewDidLoad];
-    self.view.backgroundColor = UIColor.clearColor;
-    UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
-    button.frame = self.view.bounds;
-    button.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    button.layer.cornerRadius = 17;
-    button.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightBold];
-    [button setTitle:@"TV" forState:UIControlStateNormal];
-    [button setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    [button addTarget:self action:@selector(togglePressed) forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:button];
-    yt_button = button;
-    YTUpdateButton();
-}
-
-- (void)togglePressed {
-    BOOL on = !YTPersistedOn();
-    [[NSUserDefaults standardUserDefaults] setBool:on forKey:@"yt.externalDisplay.enabled"];
+- (void)switchChanged:(UISwitch *)sender {
+    [[NSUserDefaults standardUserDefaults] setBool:sender.isOn forKey:@"yt.externalDisplay.enabled"];
     yt_sceneWaitTicks = 0;
     YTReconcileRegistration();
-    YTUpdateButton();
 }
 
 @end
 
-static void YTEnsureButton(void) {
-    if (yt_buttonWindow) return;
-    UIWindowScene *mainScene = nil;
-    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-        if (![scene isKindOfClass:UIWindowScene.class]) continue;
-        UIWindowScene *windowScene = (UIWindowScene *)scene;
-        if (windowScene.screen == UIScreen.mainScreen) {
-            mainScene = windowScene;
-            break;
-        }
+static YTSettingsSwitchHandler *yt_switchHandler;
+
+static void YTAttachSettingsSwitchIfNeeded(void) {
+    UIViewController *top = YTTopViewController();
+    if (!top || !top.viewIfLoaded) return;
+    if (![NSStringFromClass(top.class) containsString:@"Settings"]) return;
+    UIView *existing = [top.view viewWithTag:YTSettingsBarTag];
+    if (existing) {
+        UISwitch *sw = (UISwitch *)[existing viewWithTag:YTSettingsSwitchTag];
+        if (sw && sw.isOn != YTPersistedOn()) sw.on = YTPersistedOn();
+        return;
     }
-    if (!mainScene) return;
-    CGRect screen = UIScreen.mainScreen.bounds;
-    CGRect frame = CGRectMake(CGRectGetWidth(screen) - 62, CGRectGetHeight(screen) * 0.58, 52, 34);
-    UIWindow *window = [[UIWindow alloc] initWithWindowScene:mainScene];
-    window.frame = frame;
-    window.windowLevel = UIWindowLevelNormal + 5;
-    window.backgroundColor = UIColor.clearColor;
-    window.rootViewController = [YTButtonController new];
-    window.hidden = NO;
-    yt_buttonWindow = window;
+    if (!yt_switchHandler) yt_switchHandler = [YTSettingsSwitchHandler new];
+    UIView *bar = [UIView new];
+    bar.tag = YTSettingsBarTag;
+    bar.backgroundColor = UIColor.secondarySystemBackgroundColor;
+    bar.translatesAutoresizingMaskIntoConstraints = NO;
+    UILabel *label = [UILabel new];
+    label.text = @"外部ディスプレイ（モニター全画面）";
+    label.font = [UIFont systemFontOfSize:15];
+    label.translatesAutoresizingMaskIntoConstraints = NO;
+    UISwitch *sw = [UISwitch new];
+    sw.tag = YTSettingsSwitchTag;
+    sw.on = YTPersistedOn();
+    sw.translatesAutoresizingMaskIntoConstraints = NO;
+    [sw addTarget:yt_switchHandler action:@selector(switchChanged:)
+        forControlEvents:UIControlEventValueChanged];
+    [bar addSubview:label];
+    [bar addSubview:sw];
+    [top.view addSubview:bar];
+    [NSLayoutConstraint activateConstraints:@[
+        [bar.leadingAnchor constraintEqualToAnchor:top.view.leadingAnchor],
+        [bar.trailingAnchor constraintEqualToAnchor:top.view.trailingAnchor],
+        [bar.bottomAnchor constraintEqualToAnchor:top.view.safeAreaLayoutGuide.bottomAnchor],
+        [bar.heightAnchor constraintEqualToConstant:52],
+        [label.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor constant:16],
+        [label.centerYAnchor constraintEqualToAnchor:bar.centerYAnchor],
+        [sw.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor constant:-16],
+        [sw.centerYAnchor constraintEqualToAnchor:bar.centerYAnchor],
+    ]];
 }
 
 #pragma mark - watch
 
-static void YTWatchTickBody(void) {
-    YTEnsureButton();
-    yt_diagScreens = UIScreen.screens.count;
+static void YTWatchTick(void) {
+    YTAttachSettingsSwitchIfNeeded();
     UIScreen *external = YTExternalScreen();
     if (!external && yt_window && !yt_sceneHosted) YTClearWindow();
     if (!YTPersistedOn()) {
         YTReconcileRegistration();
-        yt_diagPlayable = 0;
         return;
     }
     YTReconcileRegistration();
+
+    // Once a layer is hosted, the hunt can no longer see it (it lives
+    // in the host window, which the hunt skips) — so "not found" must
+    // not tear the hosting down. Keep it while it stays in the host
+    // view; the player view persists across videos, so the hosted
+    // layer is normally the next video's layer too.
+    if (yt_layer && yt_hostView) {
+        if (yt_layer.superlayer == yt_hostView.layer) {
+            YTFitLayer();
+            return;
+        }
+        if (yt_sceneHosted) YTRestoreLayer(); else YTClearWindow();
+    }
+
     CALayer *layer = YTFindLayer();
 
     if (yt_sceneHosted) {
@@ -442,8 +498,6 @@ static void YTWatchTickBody(void) {
             return;
         }
         if (yt_layer == layer) {
-            // YouTube's own layout may try to take the layer back; if it
-            // left the host view, move it again.
             if (yt_layer.superlayer != yt_hostView.layer) {
                 [yt_hostView.layer addSublayer:yt_layer];
             }
@@ -480,11 +534,6 @@ static void YTWatchTickBody(void) {
         YTShowOnScreen(external);
         YTHostLayer(layer);
     }
-}
-
-static void YTWatchTick(void) {
-    YTWatchTickBody();
-    YTUpdateButton();
 }
 
 %ctor {
