@@ -679,10 +679,10 @@ index 0000000..bd2681e
 +uint64_t SGDSPOversamplerDropped(const SGDSPOversampler *oversampler);
 diff --git a/tweak/Sources/Shared/ExternalDisplay/ExternalDisplay.h b/tweak/Sources/Shared/ExternalDisplay/ExternalDisplay.h
 new file mode 100644
-index 0000000..b355de8
+index 0000000..851513e
 --- /dev/null
 +++ b/tweak/Sources/Shared/ExternalDisplay/ExternalDisplay.h
-@@ -0,0 +1,28 @@
+@@ -0,0 +1,45 @@
 +#import <UIKit/UIKit.h>
 +
 +// A big now playing view (artwork, title, artist, album, progress) shown on a
@@ -693,6 +693,8 @@ index 0000000..b355de8
 +#define SGKeyExternalDisplayStyle @"spotifyglass.externalDisplayStyle"
 +#define SGKeyExternalDisplayVisualizer @"spotifyglass.externalDisplayVisualizer"
 +#define SGKeyExternalDisplayVisualizerStyle @"spotifyglass.externalDisplayVisualizerStyle"
++#define SGKeyExternalDisplayVisualizerColorMode @"spotifyglass.externalDisplayVisualizerColorMode"
++#define SGKeyExternalDisplayVisualizerColor @"spotifyglass.externalDisplayVisualizerColor"
 +
 +// The now playing screen's look, picked on the settings page and read at
 +// launch like the switch: the square artwork, or the artwork as the label
@@ -710,13 +712,28 @@ index 0000000..b355de8
 +    SGExternalVisualizerStyleBurst = 1,
 +};
 +
++// Where the visualizer's colour comes from, picked on the settings page
++// and read at launch like the rest: taken from each track's artwork, or
++// the one colour picked as the custom colour, whatever plays.
++typedef NS_ENUM(NSInteger, SGExternalVisualizerColorMode) {
++    SGExternalVisualizerColorAuto = 0,
++    SGExternalVisualizerColorCustom = 1,
++};
++
++// The custom visualizer colour, kept in the defaults as a hex string
++// under SGKeyExternalDisplayVisualizerColor. The stored colour answers
++// the fallback light blue while none is stored.
++UIColor *SGExternalVisualizerStoredColor(void);
++NSString *SGExternalVisualizerStoredColorHex(void);
++void SGExternalVisualizerStoreColor(UIColor *color);
++
 +UIViewController *SGExternalDisplaySettingsPage(void);
 diff --git a/tweak/Sources/Shared/ExternalDisplay/ExternalDisplay.x b/tweak/Sources/Shared/ExternalDisplay/ExternalDisplay.x
 new file mode 100644
-index 0000000..43427dc
+index 0000000..5ace8d4
 --- /dev/null
 +++ b/tweak/Sources/Shared/ExternalDisplay/ExternalDisplay.x
-@@ -0,0 +1,1222 @@
+@@ -0,0 +1,1274 @@
 +#import <UIKit/UIKit.h>
 +#import <AudioToolbox/AudioToolbox.h>
 +#import <CoreImage/CoreImage.h>
@@ -761,10 +778,11 @@ index 0000000..43427dc
 +// the whole composition and only swaps the square artwork for a record
 +// whose label is the artwork, spinning while the track plays. On the
 +// record the visualizer draws the sound's spectrum, heard off Spotify's
-+// own output, in a colour taken from the artwork itself and with a soft
-+// glow under it, in one of two shapes picked in the settings: a straight
-+// row of bars under the track information, or rays bursting out from
-+// behind the record.
++// own output, with a soft glow under it, in one of two shapes picked in
++// the settings: a straight row of bars under the track information, or
++// rays bursting out from behind the record. Its colour is taken from the
++// artwork itself, unless the settings pick the one custom colour for
++// every track instead.
 +
 +// A rounded progress bar with a knob, which UIProgressView cannot draw.
 +@interface SGProgressBarView : UIView
@@ -841,6 +859,7 @@ index 0000000..43427dc
 +@property (nonatomic, copy) NSString *artworkURLString;
 +@property (nonatomic) BOOL visualizerOn;
 +@property (nonatomic) SGExternalVisualizerStyle visualizerStyle;
++@property (nonatomic) SGExternalVisualizerColorMode visualizerColorMode;
 +@property (nonatomic, strong) CAShapeLayer *glowLayer;
 +@property (nonatomic, strong) CAShapeLayer *barLayer;
 +@property (nonatomic, strong) CAShapeLayer *glowLayer2;
@@ -964,7 +983,13 @@ index 0000000..43427dc
 +    self.visualizerOn = SGEnabled(SGKeyExternalDisplayVisualizer);
 +    self.visualizerStyle = (SGExternalVisualizerStyle)SGInt(SGKeyExternalDisplayVisualizerStyle,
 +                                                            SGExternalVisualizerStyleStraight);
-+    self.visualizerColor = SGVisualizerFallbackColor();
++    self.visualizerColorMode = (SGExternalVisualizerColorMode)SGInt(SGKeyExternalDisplayVisualizerColorMode,
++                                                                     SGExternalVisualizerColorAuto);
++    // A custom colour is the bars' from the start and the artwork never
++    // replaces it; Auto starts at the fallback and follows each cover.
++    self.visualizerColor = self.visualizerColorMode == SGExternalVisualizerColorCustom
++        ? SGExternalVisualizerStoredColor()
++        : SGVisualizerFallbackColor();
 +    self.visualizerPeak = SGVisualizerFloor;
 +
 +    self.backgroundView = [UIImageView new];
@@ -1037,8 +1062,15 @@ index 0000000..43427dc
 +    // one stroked path; the glow is the same path stroked wide and faint
 +    // beneath the bars, so a frame costs a few path swaps and no new
 +    // layers. The burst's second, dimmer set of rays gets its own pair.
-+    // Their colour comes from the artwork (see SGExternalVisualizerColor
-+    // below) and is set on every draw.
++    // Their colour is set on every draw: the artwork's, or the custom
++    // colour, by the mode read above.
++    //
++    // The layers must be inserted below the disc's layer, never added:
++    // a sublayer added to the view's layer lands on top of every subview
++    // already there, the disc included, and the rays then paint over
++    // the record's face instead of out from behind it. Inserting each
++    // below the disc in turn stacks them glow, bars, glow, bars under it,
++    // and the disc's opaque face covers the rays' roots whole.
 +    if (vinyl && self.visualizerOn) {
 +        NSDictionary *noActions = @{@"path": NSNull.null, @"strokeColor": NSNull.null, @"lineWidth": NSNull.null};
 +        CAShapeLayer *(^makeLayer)(void) = ^CAShapeLayer *{
@@ -1056,10 +1088,10 @@ index 0000000..43427dc
 +        BOOL burst = self.visualizerStyle == SGExternalVisualizerStyleBurst;
 +        self.glowLayer2.hidden = !burst;
 +        self.barLayer2.hidden = !burst;
-+        [self.view.layer addSublayer:self.glowLayer];
-+        [self.view.layer addSublayer:self.barLayer];
-+        [self.view.layer addSublayer:self.glowLayer2];
-+        [self.view.layer addSublayer:self.barLayer2];
++        [self.view.layer insertSublayer:self.glowLayer below:self.discShadowView.layer];
++        [self.view.layer insertSublayer:self.barLayer below:self.discShadowView.layer];
++        [self.view.layer insertSublayer:self.glowLayer2 below:self.discShadowView.layer];
++        [self.view.layer insertSublayer:self.barLayer2 below:self.discShadowView.layer];
 +    }
 +
 +    self.titleLabel = [UILabel new];
@@ -1148,16 +1180,22 @@ index 0000000..43427dc
 +            // radius, the rays' lengths being proportions of the width,
 +            // computed in the draw. The straight row takes the progress
 +            // bar's column — same left edge, same width — standing on a
-+            // baseline just above it, as one pair placed together.
++            // baseline at 60% of the height, its tallest bar 8.6%, so a
++            // clear band of bare background stands between the row and
++            // the progress bar at 67.2% below it. (The row once stood on
++            // a baseline under the bar's own top, and the bars and their
++            // glow painted over the track and the times.)
 +            self.visualizerCenter = CGPointMake(CGRectGetMidX(self.discShadowView.frame),
 +                                                CGRectGetMidY(self.discShadowView.frame));
 +            self.visualizerDiscRadius = art / 2;
-+            self.visualizerRowFrame = CGRectMake(W * 0.50, H * 0.614, W * 0.42, H * 0.086);
-+            self.glowLayer.frame = self.view.bounds;
++            self.visualizerRowFrame = CGRectMake(W * 0.50, H * 0.514, W * 0.42, H * 0.086);
 +            self.barLayer.frame = self.view.bounds;
-+            self.glowLayer2.frame = self.view.bounds;
 +            self.barLayer2.frame = self.view.bounds;
 +            if (self.visualizerStyle == SGExternalVisualizerStyleBurst) {
++                self.glowLayer.frame = self.view.bounds;
++                self.glowLayer.masksToBounds = NO;
++                self.glowLayer2.frame = self.view.bounds;
++                self.glowLayer2.masksToBounds = NO;
 +                CGFloat rayWidth = MAX(3, W * 0.004);
 +                self.barLayer.lineWidth = rayWidth;
 +                self.glowLayer.lineWidth = rayWidth * 3.2;
@@ -1167,6 +1205,16 @@ index 0000000..43427dc
 +                CGFloat pitch = self.visualizerRowFrame.size.width / 56;
 +                self.barLayer.lineWidth = pitch * 0.62;
 +                self.glowLayer.lineWidth = pitch * 0.62 * 3.2;
++                // The glow's frame hugs the row, outset by the stroke's
++                // own half width, and clips what it draws: the halo ends
++                // with the row instead of washing down over the progress
++                // bar and the times under it. The draw hands the layer
++                // its path shifted into this frame's coordinates.
++                CGFloat half = self.glowLayer.lineWidth / 2;
++                self.glowLayer.frame = CGRectInset(self.visualizerRowFrame, -half, -half);
++                self.glowLayer.masksToBounds = YES;
++                self.glowLayer2.frame = self.view.bounds;
++                self.glowLayer2.masksToBounds = NO;
 +            }
 +            [self visualizerDraw];
 +        }
@@ -1284,16 +1332,22 @@ index 0000000..43427dc
 +    if (fresh) {
 +        // The loudest band of late sets the top, falling slowly, so a
 +        // quiet track moves as much as a loud one; a band's share of the
-+        // 40 dB under it is its length. A rise toward the treble, since
-+        // music has less there.
++        // 50 dB under a ceiling held 6 dB above that top is its length.
++        // The window was 40 dB with the ceiling at the top itself, and
++        // loud, dense masters — most bands within a few dB of the peak —
++        // pinned nearly every bar at full height, a solid block; the
++        // wider window spreads them over the middle of the range and
++        // the headroom keeps even the loudest band short of the top.
++        // A rise toward the treble, since music has less there.
 +        float top = self.visualizerPeak;
 +        float current = SGVisualizerFloor;
 +        for (int i = 0; i < SGVisualizerBands; i++) current = MAX(current, levels[i] + i * 0.15f);
 +        top = MAX(top - (float)(4 * dt), current);
 +        if (top < -60) top = -60;
 +        self.visualizerPeak = top;
++        float ceiling = top + 6;
 +        for (int i = 0; i < SGVisualizerBands; i++) {
-+            float value = (levels[i] + i * 0.15f - (top - 40)) / 40;
++            float value = (levels[i] + i * 0.15f - (ceiling - 50)) / 50;
 +            targets[i] = value < 0 ? 0 : value > 1 ? 1 : value;
 +        }
 +    } else {
@@ -1407,7 +1461,14 @@ index 0000000..43427dc
 +        CGPathAddLineToPoint(path, NULL, x, base - height);
 +    }
 +    self.barLayer.path = path;
-+    self.glowLayer.path = path;
++    // The glow layer's frame sits around the row and clips it (see the
++    // layout), so it takes the same path shifted into its own frame's
++    // coordinates; the bars' layer spans the view and takes it as drawn.
++    CGRect glowFrame = self.glowLayer.frame;
++    CGAffineTransform shift = CGAffineTransformMakeTranslation(-glowFrame.origin.x, -glowFrame.origin.y);
++    CGPathRef glowPath = CGPathCreateCopyByTransformingPath(path, &shift);
++    self.glowLayer.path = glowPath;
++    CGPathRelease(glowPath);
 +    CGPathRelease(path);
 +    self.barLayer.strokeColor = [UIColor colorWithRed:red green:green blue:blue alpha:0.95].CGColor;
 +    self.glowLayer.strokeColor = [UIColor colorWithRed:red green:green blue:blue alpha:0.16].CGColor;
@@ -1551,7 +1612,11 @@ index 0000000..43427dc
 +    self.labelView.image = nil;
 +    self.backgroundView.image = nil;
 +    if (!urlString.length) {
-+        self.visualizerColor = SGVisualizerFallbackColor();
++        // A custom colour stands whatever plays, silence included; Auto
++        // falls back to the plain blue until a cover offers one.
++        if (self.visualizerColorMode == SGExternalVisualizerColorAuto) {
++            self.visualizerColor = SGVisualizerFallbackColor();
++        }
 +        return;
 +    }
 +    NSURL *url = [NSURL URLWithString:urlString];
@@ -1575,7 +1640,11 @@ index 0000000..43427dc
 +            dispatch_async(dispatch_get_main_queue(), ^{
 +                if ([self.artworkURLString isEqualToString:urlString]) {
 +                    if (background) self.backgroundView.image = background;
-+                    if (vizColor) self.visualizerColor = vizColor;
++                    // The cover's colour is the bars' only under Auto; a
++                    // custom colour is never the artwork's to replace.
++                    if (vizColor && self.visualizerColorMode == SGExternalVisualizerColorAuto) {
++                        self.visualizerColor = vizColor;
++                    }
 +                }
 +            });
 +        });
@@ -1941,23 +2010,104 @@ index 0000000..43427dc
 +#pragma clang diagnostic pop
 diff --git a/tweak/Sources/Shared/ExternalDisplay/ExternalDisplaySettings.m b/tweak/Sources/Shared/ExternalDisplay/ExternalDisplaySettings.m
 new file mode 100644
-index 0000000..2b3e84f
+index 0000000..d52078c
 --- /dev/null
 +++ b/tweak/Sources/Shared/ExternalDisplay/ExternalDisplaySettings.m
-@@ -0,0 +1,16 @@
+@@ -0,0 +1,97 @@
 +// The external display's settings: the switch and the look, read at launch
 +// like the rest.
 +#import "Core/SGCore.h"
 +#import "Settings/SGModPage.h"
++#import "Settings/SGPageStyle.h"
 +#import "ExternalDisplay.h"
 +
++// Posted when the colour mode or the stored custom colour changes, so
++// the page shows or hides the custom colour row and re-reads its value.
++static NSNotificationName const SGExternalVisualizerColorDidChange = @"SGExternalVisualizerColorDidChange";
++
++// The custom colour lives in the defaults as its hex string, "#RRGGBB",
++// which is also how the settings page shows it. While none is stored the
++// colour is the light blue the bars fall back to without a cover's help.
++static NSString *const SGExternalVisualizerColorDefault = @"#AADEFF";
++
++UIColor *SGExternalVisualizerStoredColor(void) {
++    unsigned value = 0xAADEFF;
++    NSString *hex = SGExternalVisualizerStoredColorHex();
++    NSScanner *scanner = [NSScanner scannerWithString:[hex hasPrefix:@"#"] ? [hex substringFromIndex:1] : hex];
++    unsigned scanned;
++    if ([scanner scanHexInt:&scanned] && scanner.isAtEnd) value = scanned;
++    return [UIColor colorWithRed:((value >> 16) & 0xFF) / 255.0
++                           green:((value >> 8) & 0xFF) / 255.0
++                            blue:(value & 0xFF) / 255.0 alpha:1];
++}
++
++NSString *SGExternalVisualizerStoredColorHex(void) {
++    NSString *hex = [NSUserDefaults.standardUserDefaults stringForKey:SGKeyExternalDisplayVisualizerColor];
++    return hex.length ? hex : SGExternalVisualizerColorDefault;
++}
++
++void SGExternalVisualizerStoreColor(UIColor *color) {
++    CGFloat r = 0, g = 0, b = 0, a = 0;
++    [color getRed:&r green:&g blue:&b alpha:&a];
++    NSString *hex = [NSString stringWithFormat:@"#%02lX%02lX%02lX",
++                     (long)lround(MIN(1, MAX(0, r)) * 255),
++                     (long)lround(MIN(1, MAX(0, g)) * 255),
++                     (long)lround(MIN(1, MAX(0, b)) * 255)];
++    [NSUserDefaults.standardUserDefaults setObject:hex forKey:SGKeyExternalDisplayVisualizerColor];
++}
++
++#pragma mark - picker
++
++// The system's colour picker, the way the accent colour is picked: a
++// retained delegate stores the finished colour, and the page hears of
++// it so the row shows the new hex at once.
++@interface SGExternalVisualizerColorPicker : NSObject <UIColorPickerViewControllerDelegate>
++@end
++
++@implementation SGExternalVisualizerColorPicker
++
++- (void)colorPickerViewControllerDidFinish:(UIColorPickerViewController *)picker {
++    SGExternalVisualizerStoreColor(picker.selectedColor);
++    [NSNotificationCenter.defaultCenter postNotificationName:SGExternalVisualizerColorDidChange object:nil];
++}
++
++@end
++
++static void SGExternalPickVisualizerColor(void) {
++    static SGExternalVisualizerColorPicker *delegate;
++    if (!delegate) delegate = [SGExternalVisualizerColorPicker new];
++    UIColorPickerViewController *picker = [UIColorPickerViewController new];
++    picker.supportsAlpha = NO;
++    picker.selectedColor = SGExternalVisualizerStoredColor();
++    picker.delegate = delegate;
++    [SGTopController() presentViewController:picker animated:YES completion:nil];
++}
++
++#pragma mark - page
++
 +UIViewController *SGExternalDisplaySettingsPage(void) {
++    SGModRow *colorMode = SGChoiceRow(@"Visualizer color", @"Auto takes the bars' and rays' colour from each track's artwork; Custom uses the one colour below, whatever plays", SGKeyExternalDisplayVisualizerColorMode, @[@"Auto", @"Custom"], SGExternalVisualizerColorAuto);
++    colorMode.chosen = ^(NSInteger index) {
++        [NSNotificationCenter.defaultCenter postNotificationName:SGExternalVisualizerColorDidChange object:nil];
++    };
++    SGModRow *customColor = SGStatActionRow(@"Custom color", nil, ^NSString *{
++        return SGExternalVisualizerStoredColorHex();
++    }, ^{
++        SGExternalPickVisualizerColor();
++    });
++    customColor.visible = ^BOOL {
++        return SGInt(SGKeyExternalDisplayVisualizerColorMode, SGExternalVisualizerColorAuto) == SGExternalVisualizerColorCustom;
++    };
++    customColor.refreshOn = SGExternalVisualizerColorDidChange;
++
 +    return [[SGModPage alloc] initWithTitle:@"External display" intro:SGRestartNote sections:@[
 +        SGSection(nil, @[
 +            SGSwitchRow(@"Now playing screen", @"Artwork, title and progress on a connected monitor or TV instead of the mirrored phone screen", SGKeyExternalDisplay),
 +            SGChoiceRow(@"Style", @"Artwork shows the square cover; Vinyl makes it the label of a record that spins while the track plays", SGKeyExternalDisplayStyle, @[@"Artwork", @"Vinyl"], SGExternalDisplayStyleArtwork),
-+            SGSwitchRow(@"Visualizer", @"Bars or rays that follow the sound, in a colour taken from the artwork. Vinyl style only", SGKeyExternalDisplayVisualizer),
++            SGSwitchRow(@"Visualizer", @"Bars or rays that follow the sound. Vinyl style only", SGKeyExternalDisplayVisualizer),
 +            SGChoiceRow(@"Visualizer style", @"Straight draws a row of bars under the track information; Burst sends rays out from behind the record", SGKeyExternalDisplayVisualizerStyle, @[@"Straight", @"Burst"], SGExternalVisualizerStyleStraight),
++            colorMode,
++            customColor,
 +        ]),
 +    ] footer:@"Shows while a display is connected by cable. Playback is still controlled on the phone."];
 +}
