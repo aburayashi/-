@@ -679,10 +679,10 @@ index 0000000..bd2681e
 +uint64_t SGDSPOversamplerDropped(const SGDSPOversampler *oversampler);
 diff --git a/tweak/Sources/Shared/ExternalDisplay/ExternalDisplay.h b/tweak/Sources/Shared/ExternalDisplay/ExternalDisplay.h
 new file mode 100644
-index 0000000..851513e
+index 0000000..113459c
 --- /dev/null
 +++ b/tweak/Sources/Shared/ExternalDisplay/ExternalDisplay.h
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,46 @@
 +#import <UIKit/UIKit.h>
 +
 +// A big now playing view (artwork, title, artist, album, progress) shown on a
@@ -693,6 +693,7 @@ index 0000000..851513e
 +#define SGKeyExternalDisplayStyle @"spotifyglass.externalDisplayStyle"
 +#define SGKeyExternalDisplayVisualizer @"spotifyglass.externalDisplayVisualizer"
 +#define SGKeyExternalDisplayVisualizerStyle @"spotifyglass.externalDisplayVisualizerStyle"
++#define SGKeyExternalDisplayVisualizerGlow @"spotifyglass.externalDisplayVisualizerGlow"
 +#define SGKeyExternalDisplayVisualizerColorMode @"spotifyglass.externalDisplayVisualizerColorMode"
 +#define SGKeyExternalDisplayVisualizerColor @"spotifyglass.externalDisplayVisualizerColor"
 +
@@ -706,7 +707,7 @@ index 0000000..851513e
 +
 +// The visualizer's shape, picked on the settings page and read at launch
 +// like the switch: a straight row of bars under the track information, or
-+// rays bursting out from behind the record. Vinyl style only, either way.
++// rays bursting out from behind the record or the square artwork.
 +typedef NS_ENUM(NSInteger, SGExternalVisualizerStyle) {
 +    SGExternalVisualizerStyleStraight = 0,
 +    SGExternalVisualizerStyleBurst = 1,
@@ -730,10 +731,10 @@ index 0000000..851513e
 +UIViewController *SGExternalDisplaySettingsPage(void);
 diff --git a/tweak/Sources/Shared/ExternalDisplay/ExternalDisplay.x b/tweak/Sources/Shared/ExternalDisplay/ExternalDisplay.x
 new file mode 100644
-index 0000000..5ace8d4
+index 0000000..dbf0c98
 --- /dev/null
 +++ b/tweak/Sources/Shared/ExternalDisplay/ExternalDisplay.x
-@@ -0,0 +1,1274 @@
+@@ -0,0 +1,1282 @@
 +#import <UIKit/UIKit.h>
 +#import <AudioToolbox/AudioToolbox.h>
 +#import <CoreImage/CoreImage.h>
@@ -776,11 +777,11 @@ index 0000000..5ace8d4
 +// sizes are proportions of the display, computed in layoutSubviews, so
 +// the composition holds at any monitor resolution. The Vinyl style keeps
 +// the whole composition and only swaps the square artwork for a record
-+// whose label is the artwork, spinning while the track plays. On the
-+// record the visualizer draws the sound's spectrum, heard off Spotify's
++// whose label is the artwork, spinning while the track plays. In either
++// style the visualizer draws the sound's spectrum, heard off Spotify's
 +// own output, with a soft glow under it, in one of two shapes picked in
 +// the settings: a straight row of bars under the track information, or
-+// rays bursting out from behind the record. Its colour is taken from the
++// rays bursting out from behind the cover. Its colour is taken from the
 +// artwork itself, unless the settings pick the one custom colour for
 +// every track instead.
 +
@@ -858,6 +859,7 @@ index 0000000..5ace8d4
 +@property (nonatomic, strong) UILabel *pausedLabel;
 +@property (nonatomic, copy) NSString *artworkURLString;
 +@property (nonatomic) BOOL visualizerOn;
++@property (nonatomic) BOOL visualizerGlowOn;
 +@property (nonatomic) SGExternalVisualizerStyle visualizerStyle;
 +@property (nonatomic) SGExternalVisualizerColorMode visualizerColorMode;
 +@property (nonatomic, strong) CAShapeLayer *glowLayer;
@@ -981,6 +983,7 @@ index 0000000..5ace8d4
 +    // the settings page already asks for.
 +    self.style = (SGExternalDisplayStyle)SGInt(SGKeyExternalDisplayStyle, SGExternalDisplayStyleArtwork);
 +    self.visualizerOn = SGEnabled(SGKeyExternalDisplayVisualizer);
++    self.visualizerGlowOn = SGEnabled(SGKeyExternalDisplayVisualizerGlow);
 +    self.visualizerStyle = (SGExternalVisualizerStyle)SGInt(SGKeyExternalDisplayVisualizerStyle,
 +                                                            SGExternalVisualizerStyleStraight);
 +    self.visualizerColorMode = (SGExternalVisualizerColorMode)SGInt(SGKeyExternalDisplayVisualizerColorMode,
@@ -1057,21 +1060,22 @@ index 0000000..5ace8d4
 +    self.spindleView.backgroundColor = [UIColor colorWithWhite:0.9 alpha:1];
 +    [self.discView addSubview:self.spindleView];
 +
-+    // The visualizer: shape layers under the record, so the burst's rays
-+    // slide out from behind the disc, and under the text. Each shape is
-+    // one stroked path; the glow is the same path stroked wide and faint
-+    // beneath the bars, so a frame costs a few path swaps and no new
-+    // layers. The burst's second, dimmer set of rays gets its own pair.
-+    // Their colour is set on every draw: the artwork's, or the custom
-+    // colour, by the mode read above.
++    // The visualizer: shape layers under the cover, so the burst's rays
++    // slide out from behind the disc or the square artwork, and under
++    // the text. Each shape is one stroked path; the glow is the same
++    // path stroked wide and faint beneath the bars, so a frame costs a
++    // few path swaps and no new layers. The burst's second, dimmer set
++    // of rays gets its own pair. Their colour is set on every draw: the
++    // artwork's, or the custom colour, by the mode read above.
 +    //
-+    // The layers must be inserted below the disc's layer, never added:
++    // The layers must be inserted below the cover's layer, never added:
 +    // a sublayer added to the view's layer lands on top of every subview
-+    // already there, the disc included, and the rays then paint over
-+    // the record's face instead of out from behind it. Inserting each
-+    // below the disc in turn stacks them glow, bars, glow, bars under it,
-+    // and the disc's opaque face covers the rays' roots whole.
-+    if (vinyl && self.visualizerOn) {
++    // already there, the cover included, and the rays then paint over
++    // its face instead of out from behind it. Inserting each below the
++    // cover in turn stacks them glow, bars, glow, bars under it, and the
++    // cover's opaque face covers the rays' roots whole.
++    if (self.visualizerOn) {
++        CALayer *coverLayer = vinyl ? self.discShadowView.layer : self.artworkShadowView.layer;
 +        NSDictionary *noActions = @{@"path": NSNull.null, @"strokeColor": NSNull.null, @"lineWidth": NSNull.null};
 +        CAShapeLayer *(^makeLayer)(void) = ^CAShapeLayer *{
 +            CAShapeLayer *layer = [CAShapeLayer layer];
@@ -1086,12 +1090,15 @@ index 0000000..5ace8d4
 +        self.glowLayer2 = makeLayer();
 +        self.barLayer2 = makeLayer();
 +        BOOL burst = self.visualizerStyle == SGExternalVisualizerStyleBurst;
-+        self.glowLayer2.hidden = !burst;
++        // The glow is its own switch: off, the glow layers stay hidden
++        // and only the bars or rays themselves are drawn.
++        self.glowLayer.hidden = !self.visualizerGlowOn;
++        self.glowLayer2.hidden = !burst || !self.visualizerGlowOn;
 +        self.barLayer2.hidden = !burst;
-+        [self.view.layer insertSublayer:self.glowLayer below:self.discShadowView.layer];
-+        [self.view.layer insertSublayer:self.barLayer below:self.discShadowView.layer];
-+        [self.view.layer insertSublayer:self.glowLayer2 below:self.discShadowView.layer];
-+        [self.view.layer insertSublayer:self.barLayer2 below:self.discShadowView.layer];
++        [self.view.layer insertSublayer:self.glowLayer below:coverLayer];
++        [self.view.layer insertSublayer:self.barLayer below:coverLayer];
++        [self.view.layer insertSublayer:self.glowLayer2 below:coverLayer];
++        [self.view.layer insertSublayer:self.barLayer2 below:coverLayer];
 +    }
 +
 +    self.titleLabel = [UILabel new];
@@ -1156,6 +1163,9 @@ index 0000000..5ace8d4
 +    self.totalLabel.font = timeFont;
 +
 +    CGFloat art = H * 0.64;
++    // On the record the progress bar rides a little lower than on the
++    // artwork, making room for the visualizer's pair above it.
++    CGFloat barY = self.style == SGExternalDisplayStyleVinyl ? H * 0.672 : H * 0.653;
 +    if (self.style == SGExternalDisplayStyleVinyl) {
 +        // The record takes the artwork's exact slot and size.
 +        self.discShadowView.frame = CGRectMake(W * 0.078, (H - art) / 2, art, art);
@@ -1175,55 +1185,57 @@ index 0000000..5ace8d4
 +        CGFloat spindle = MAX(8, art * 0.035);
 +        self.spindleView.frame = CGRectMake((art - spindle) / 2, (art - spindle) / 2, spindle, spindle);
 +        self.spindleView.layer.cornerRadius = spindle / 2;
-+        if (self.barLayer) {
-+            // The burst's geometry is the record itself: its centre and
-+            // radius, the rays' lengths being proportions of the width,
-+            // computed in the draw. The straight row takes the progress
-+            // bar's column — same left edge, same width — standing on a
-+            // baseline at 60% of the height, its tallest bar 8.6%, so a
-+            // clear band of bare background stands between the row and
-+            // the progress bar at 67.2% below it. (The row once stood on
-+            // a baseline under the bar's own top, and the bars and their
-+            // glow painted over the track and the times.)
-+            self.visualizerCenter = CGPointMake(CGRectGetMidX(self.discShadowView.frame),
-+                                                CGRectGetMidY(self.discShadowView.frame));
-+            self.visualizerDiscRadius = art / 2;
-+            self.visualizerRowFrame = CGRectMake(W * 0.50, H * 0.514, W * 0.42, H * 0.086);
-+            self.barLayer.frame = self.view.bounds;
-+            self.barLayer2.frame = self.view.bounds;
-+            if (self.visualizerStyle == SGExternalVisualizerStyleBurst) {
-+                self.glowLayer.frame = self.view.bounds;
-+                self.glowLayer.masksToBounds = NO;
-+                self.glowLayer2.frame = self.view.bounds;
-+                self.glowLayer2.masksToBounds = NO;
-+                CGFloat rayWidth = MAX(3, W * 0.004);
-+                self.barLayer.lineWidth = rayWidth;
-+                self.glowLayer.lineWidth = rayWidth * 3.2;
-+                self.barLayer2.lineWidth = rayWidth * 0.8;
-+                self.glowLayer2.lineWidth = rayWidth * 2.6;
-+            } else {
-+                CGFloat pitch = self.visualizerRowFrame.size.width / 56;
-+                self.barLayer.lineWidth = pitch * 0.62;
-+                self.glowLayer.lineWidth = pitch * 0.62 * 3.2;
-+                // The glow's frame hugs the row, outset by the stroke's
-+                // own half width, and clips what it draws: the halo ends
-+                // with the row instead of washing down over the progress
-+                // bar and the times under it. The draw hands the layer
-+                // its path shifted into this frame's coordinates.
-+                CGFloat half = self.glowLayer.lineWidth / 2;
-+                self.glowLayer.frame = CGRectInset(self.visualizerRowFrame, -half, -half);
-+                self.glowLayer.masksToBounds = YES;
-+                self.glowLayer2.frame = self.view.bounds;
-+                self.glowLayer2.masksToBounds = NO;
-+            }
-+            [self visualizerDraw];
-+        }
 +    } else {
 +        self.artworkShadowView.frame = CGRectMake(W * 0.078, (H - art) / 2, art, art);
 +        self.artworkShadowView.layer.cornerRadius = art * 0.052;
 +        self.artworkShadowView.layer.shadowRadius = H * 0.03;
 +        self.artworkView.frame = self.artworkShadowView.bounds;
 +        self.artworkView.layer.cornerRadius = art * 0.052;
++    }
++
++    if (self.barLayer) {
++        // The burst's geometry is the cover itself, whichever style is
++        // showing: its centre and radius, the rays' lengths being
++        // proportions of the width, computed in the draw. The straight
++        // row takes the progress bar's column — same left edge, same
++        // width — standing on a baseline 7.2% of the height above the
++        // progress bar, its tallest bar 8.6%, so a clear band of bare
++        // background stands between the row and the bar below it. (The
++        // row once stood on a baseline under the bar's own top, and the
++        // bars and their glow painted over the track and the times.)
++        CGRect cover = self.style == SGExternalDisplayStyleVinyl ? self.discShadowView.frame
++                                                                  : self.artworkShadowView.frame;
++        self.visualizerCenter = CGPointMake(CGRectGetMidX(cover), CGRectGetMidY(cover));
++        self.visualizerDiscRadius = art / 2;
++        self.visualizerRowFrame = CGRectMake(W * 0.50, barY - H * 0.072 - H * 0.086, W * 0.42, H * 0.086);
++        self.barLayer.frame = self.view.bounds;
++        self.barLayer2.frame = self.view.bounds;
++        if (self.visualizerStyle == SGExternalVisualizerStyleBurst) {
++            self.glowLayer.frame = self.view.bounds;
++            self.glowLayer.masksToBounds = NO;
++            self.glowLayer2.frame = self.view.bounds;
++            self.glowLayer2.masksToBounds = NO;
++            CGFloat rayWidth = MAX(3, W * 0.004);
++            self.barLayer.lineWidth = rayWidth;
++            self.glowLayer.lineWidth = rayWidth * 3.2;
++            self.barLayer2.lineWidth = rayWidth * 0.8;
++            self.glowLayer2.lineWidth = rayWidth * 2.6;
++        } else {
++            CGFloat pitch = self.visualizerRowFrame.size.width / 56;
++            self.barLayer.lineWidth = pitch * 0.62;
++            self.glowLayer.lineWidth = pitch * 0.62 * 3.2;
++            // The glow's frame hugs the row, outset by the stroke's
++            // own half width, and clips what it draws: the halo ends
++            // with the row instead of washing down over the progress
++            // bar and the times under it. The draw hands the layer
++            // its path shifted into this frame's coordinates.
++            CGFloat half = self.glowLayer.lineWidth / 2;
++            self.glowLayer.frame = CGRectInset(self.visualizerRowFrame, -half, -half);
++            self.glowLayer.masksToBounds = YES;
++            self.glowLayer2.frame = self.view.bounds;
++            self.glowLayer2.masksToBounds = NO;
++        }
++        [self visualizerDraw];
 +    }
 +
 +    CGFloat infoX = W * 0.50;
@@ -1236,9 +1248,6 @@ index 0000000..5ace8d4
 +        y += size.height + H * 0.014;
 +    }
 +
-+    // On the record the progress bar rides a little lower than on the
-+    // artwork, making room for the visualizer's pair above it.
-+    CGFloat barY = self.style == SGExternalDisplayStyleVinyl ? H * 0.672 : H * 0.653;
 +    CGFloat barH = MAX(5, H * 0.01);
 +    self.progressBar.frame = CGRectMake(infoX, barY, W * 0.42, barH);
 +    CGFloat timeY = barY + barH + H * 0.012;
@@ -1291,10 +1300,10 @@ index 0000000..5ace8d4
 +// The bars are redrawn by a plain timer at 30 frames a second, not a
 +// display link: a link would pace itself against the phone's screen, and
 +// the external scene has no say in that. The timer runs only while the
-+// record is on a display and the bars have not settled; a pause lets them
++// screen is on a display and the bars have not settled; a pause lets them
 +// fall to their stubs, and then it stops until the next refresh.
 +- (void)visualizerTimerSync {
-+    BOOL wanted = self.style == SGExternalDisplayStyleVinyl && self.visualizerOn && self.barLayer &&
++    BOOL wanted = self.visualizerOn && self.barLayer &&
 +                  self.view.window != nil && !self.visualizerSettled;
 +    if (wanted && !self.visualizerTimer) {
 +        self.visualizerTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 / 30 repeats:YES
@@ -1397,11 +1406,11 @@ index 0000000..5ace8d4
 +
 +// One path per layer. Straight: 56 bars across the information column,
 +// standing on the baseline, the low bands at the left. Burst: 72 rays out
-+// from behind the record, the first band at three o'clock and the pitch
++// from behind the cover, the first band at three o'clock and the pitch
 +// rising clockwise, plus 36 shorter, dimmer rays in the gaps; the rays
-+// start inside the disc, which covers their roots, so they appear to
++// start inside the cover, which covers their roots, so they appear to
 +// slide out from behind it. At rest every bar keeps a short stub, and
-+// the burst's rays rest at the record's rim.
++// the burst's rays rest at the cover's rim.
 +- (void)visualizerDraw {
 +    if (!self.barLayer) return;
 +    CGFloat red, green, blue, alpha;
@@ -1504,7 +1513,7 @@ index 0000000..5ace8d4
 +    self.albumLabel.text = [album isKindOfClass:NSString.class] ? album : nil;
 +    self.pausedLabel.hidden = !state.isPaused;
 +    [self setDiscSpinning:!state.isPaused];
-+    SGVisualizerSetWanted(self.style == SGExternalDisplayStyleVinyl && self.visualizerOn);
++    SGVisualizerSetWanted(self.visualizerOn);
 +    if (!state.isPaused) self.visualizerSettled = NO;
 +    [self visualizerTimerSync];
 +
@@ -2010,10 +2019,10 @@ index 0000000..5ace8d4
 +#pragma clang diagnostic pop
 diff --git a/tweak/Sources/Shared/ExternalDisplay/ExternalDisplaySettings.m b/tweak/Sources/Shared/ExternalDisplay/ExternalDisplaySettings.m
 new file mode 100644
-index 0000000..d52078c
+index 0000000..1a7e839
 --- /dev/null
 +++ b/tweak/Sources/Shared/ExternalDisplay/ExternalDisplaySettings.m
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,98 @@
 +// The external display's settings: the switch and the look, read at launch
 +// like the rest.
 +#import "Core/SGCore.h"
@@ -2104,8 +2113,9 @@ index 0000000..d52078c
 +        SGSection(nil, @[
 +            SGSwitchRow(@"Now playing screen", @"Artwork, title and progress on a connected monitor or TV instead of the mirrored phone screen", SGKeyExternalDisplay),
 +            SGChoiceRow(@"Style", @"Artwork shows the square cover; Vinyl makes it the label of a record that spins while the track plays", SGKeyExternalDisplayStyle, @[@"Artwork", @"Vinyl"], SGExternalDisplayStyleArtwork),
-+            SGSwitchRow(@"Visualizer", @"Bars or rays that follow the sound. Vinyl style only", SGKeyExternalDisplayVisualizer),
++            SGSwitchRow(@"Visualizer", @"Bars or rays that follow the sound, in either display style", SGKeyExternalDisplayVisualizer),
 +            SGChoiceRow(@"Visualizer style", @"Straight draws a row of bars under the track information; Burst sends rays out from behind the record", SGKeyExternalDisplayVisualizerStyle, @[@"Straight", @"Burst"], SGExternalVisualizerStyleStraight),
++            SGSwitchRow(@"Visualizer glow", @"A soft glow under the bars or rays", SGKeyExternalDisplayVisualizerGlow),
 +            colorMode,
 +            customColor,
 +        ]),
