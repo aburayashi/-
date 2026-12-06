@@ -4,11 +4,17 @@
 
 // Full-screen video on a wired external display for the YouTube app.
 //
-// v0.16 note: the video processing is the device-confirmed v0.12 form,
+// v0.17 note: the video processing is the device-confirmed v0.12 form,
 // restored verbatim in behaviour after the v0.14 rewrite left the
-// monitor black. The only change from v0.12 is the toggle's home: the
-// floating button is gone (the user found it in the way) and the
-// switch now sits at the bottom of YouTube's own settings screen.
+// monitor black; it has not changed since. What changed in v0.17 is
+// only the toggle. v0.16's switch was a bar pinned to the settings
+// screen by a generic topmost-controller walk, and on a fresh install
+// it never appeared — worse, the feature defaulted to OFF whenever
+// the saved defaults key was absent, so deleting and reinstalling the
+// app silently killed the feature. The toggle is now a real row in
+// the settings list's "Tweaks" section, registered through the same
+// YTSettingsSectionItemManager mechanism every other tweak in the
+// uYouEnhanced IPA uses, and a missing defaults key now means ON.
 //
 // Established facts:
 // - YouTube renders most videos into an AVSampleBufferDisplayLayer fed
@@ -299,7 +305,14 @@ static UIViewController *YTStandbyController(void) {
 #pragma mark - registration plumbing
 
 static BOOL YTPersistedOn(void) {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"yt.externalDisplay.enabled"];
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    // No saved choice yet (fresh install, or the app data was wiped):
+    // the feature is ON. The settings toggle writes the key the first
+    // time the user flips it, and that explicit choice wins from then
+    // on. (Before v0.17 an absent key read as OFF, which is why a
+    // delete + reinstall silently disabled the feature.)
+    if ([defaults objectForKey:@"yt.externalDisplay.enabled"] == nil) return YES;
+    return [defaults boolForKey:@"yt.externalDisplay.enabled"];
 }
 
 // The app's main window: the key window when it belongs to the app's
@@ -329,26 +342,6 @@ static UIViewController *YTBestHostController(void) {
     UIViewController *host = window.rootViewController;
     while (host.presentedViewController) host = host.presentedViewController;
     return host;
-}
-
-// The actually-visible controller: like the above, but also descends
-// into navigation stacks and tab bars. YouTube pushes its settings
-// screen onto a navigation stack rather than presenting it, which is
-// why the v0.14 settings switch (presented-only walk) never appeared.
-static UIViewController *YTTopViewController(void) {
-    UIViewController *top = YTMainWindow().rootViewController;
-    for (;;) {
-        if (top.presentedViewController) {
-            top = top.presentedViewController;
-        } else if ([top isKindOfClass:UINavigationController.class]) {
-            top = ((UINavigationController *)top).visibleViewController;
-        } else if ([top isKindOfClass:UITabBarController.class]) {
-            top = ((UITabBarController *)top).selectedViewController;
-        } else {
-            return top;
-        }
-        if (!top) return nil;
-    }
 }
 
 static void YTRegisterOnHost(UIViewController *host) {
@@ -397,76 +390,151 @@ static void YTReconcileRegistration(void) {
     if (host && host != yt_lastHost) YTRegisterOnHost(host);
 }
 
-#pragma mark - settings switch
+#pragma mark - settings toggle (Tweaks section)
 
-// No floating button (the user found it in the way): whenever a
-// settings screen is the visible interface, a slim bar with the on/off
-// switch is pinned to the bottom of that screen. Detection is generic
-// — any visible view controller whose class name contains "Settings" —
-// because YouTube's settings are assembled from section controllers
-// whose exact host class varies by version.
-static const NSInteger YTSettingsBarTag = 0xED1501;
-static const NSInteger YTSettingsSwitchTag = 0xED1502;
+// No floating button (the user found it in the way), and no pinned
+// bar either: the toggle is a real row in the settings list's
+// "Tweaks" section, registered through YouTube's own settings
+// machinery — the exact mechanism every other tweak in the
+// uYouEnhanced IPA (YouPiP, DontEatMyContent, YouSlider, ...) uses:
+//
+// - YTSettingsSectionItemManager builds each settings category when
+//   the settings screen asks for it via
+//   updateSectionForCategory:withEntry:. We hook that, and for our
+//   own category we hand the settings view controller a section with
+//   one switch item built by YTSettingsSectionItem's factory.
+// - The category has to be part of the settings category order
+//   (YTAppSettingsPresentationData) and of the "Tweaks" group's
+//   ordered categories (YTSettingsGroupData; the group itself is
+//   contributed by YouGroupSettings under group type 'psyt').
+//
+// The category id is a four-char code like the other tweaks use
+// ('ytic', 'ytsl', ...), which cannot collide with YouTube's own
+// small-integer categories or with the ids YouGroupSettings lists.
+static const NSInteger YTEDSection = 'yted';
+static const NSInteger YTEDTweaksGroup = 'psyt';
+static const NSInteger YTEDIconTypeTV = 473; // YT_TV, the monitor icon
 
-@interface YTSettingsSwitchHandler : NSObject
+@class YTSettingsCell;
+
+@interface YTSettingsSectionItem : NSObject
++ (instancetype)switchItemWithTitle:(NSString *)title titleDescription:(NSString *)titleDescription
+    accessibilityIdentifier:(NSString *)accessibilityIdentifier switchOn:(BOOL)switchOn
+    switchBlock:(BOOL (^)(YTSettingsCell *, BOOL))switchBlock settingItemId:(int)settingItemId;
 @end
 
-@implementation YTSettingsSwitchHandler
+@interface YTIIcon : NSObject
+@property (nonatomic, assign) int iconType;
+@end
 
-- (void)switchChanged:(UISwitch *)sender {
-    [[NSUserDefaults standardUserDefaults] setBool:sender.isOn forKey:@"yt.externalDisplay.enabled"];
-    yt_sceneWaitTicks = 0;
-    YTReconcileRegistration();
+@interface YTSettingsViewController : UIViewController
+- (void)setSectionItems:(NSMutableArray *)sectionItems forCategory:(NSInteger)category
+    title:(NSString *)title icon:(YTIIcon *)icon titleDescription:(NSString *)titleDescription
+    headerHidden:(BOOL)headerHidden;
+- (void)setSectionItems:(NSMutableArray *)sectionItems forCategory:(NSInteger)category
+    title:(NSString *)title titleDescription:(NSString *)titleDescription
+    headerHidden:(BOOL)headerHidden;
+@end
+
+@interface YTSettingsGroupData : NSObject
+@property (nonatomic, readonly, assign) NSUInteger type;
+@end
+
+@interface YTSettingsSectionItemManager (YTExternalDisplay)
+- (void)updateYTExternalDisplaySectionWithEntry:(id)entry;
+@end
+
+%hook YTSettingsSectionItemManager
+
+%new(v@:@)
+- (void)updateYTExternalDisplaySectionWithEntry:(id)entry {
+    YTSettingsViewController *delegate = nil;
+    @try { delegate = [self valueForKey:@"_dataDelegate"]; } @catch (id ex) {}
+    if (!delegate) return;
+    YTSettingsSectionItem *item = [%c(YTSettingsSectionItem)
+        switchItemWithTitle:@"外部ディスプレイ"
+        titleDescription:@"有線接続したモニターに、動画を全画面で映します"
+        accessibilityIdentifier:nil
+        switchOn:YTPersistedOn()
+        switchBlock:^BOOL(YTSettingsCell *cell, BOOL enabled) {
+            [[NSUserDefaults standardUserDefaults] setBool:enabled
+                forKey:@"yt.externalDisplay.enabled"];
+            yt_sceneWaitTicks = 0;
+            YTReconcileRegistration();
+            return YES;
+        }
+        settingItemId:0];
+    NSMutableArray *sectionItems = [NSMutableArray arrayWithObject:item];
+    if ([delegate respondsToSelector:@selector(setSectionItems:forCategory:title:icon:titleDescription:headerHidden:)]) {
+        YTIIcon *icon = [%c(YTIIcon) new];
+        icon.iconType = (int)YTEDIconTypeTV;
+        [delegate setSectionItems:sectionItems forCategory:YTEDSection
+            title:@"External Display" icon:icon titleDescription:nil headerHidden:NO];
+    } else if ([delegate respondsToSelector:@selector(setSectionItems:forCategory:title:titleDescription:headerHidden:)]) {
+        [delegate setSectionItems:sectionItems forCategory:YTEDSection
+            title:@"External Display" titleDescription:nil headerHidden:NO];
+    }
 }
 
-@end
-
-static YTSettingsSwitchHandler *yt_switchHandler;
-
-static void YTAttachSettingsSwitchIfNeeded(void) {
-    UIViewController *top = YTTopViewController();
-    if (!top || !top.viewIfLoaded) return;
-    if (![NSStringFromClass(top.class) containsString:@"Settings"]) return;
-    UIView *existing = [top.view viewWithTag:YTSettingsBarTag];
-    if (existing) {
-        UISwitch *sw = (UISwitch *)[existing viewWithTag:YTSettingsSwitchTag];
-        if (sw && sw.isOn != YTPersistedOn()) sw.on = YTPersistedOn();
+- (void)updateSectionForCategory:(NSUInteger)category withEntry:(id)entry {
+    if (category == (NSUInteger)YTEDSection) {
+        [self updateYTExternalDisplaySectionWithEntry:entry];
         return;
     }
-    if (!yt_switchHandler) yt_switchHandler = [YTSettingsSwitchHandler new];
-    UIView *bar = [UIView new];
-    bar.tag = YTSettingsBarTag;
-    bar.backgroundColor = UIColor.secondarySystemBackgroundColor;
-    bar.translatesAutoresizingMaskIntoConstraints = NO;
-    UILabel *label = [UILabel new];
-    label.text = @"外部ディスプレイ（モニター全画面）";
-    label.font = [UIFont systemFontOfSize:15];
-    label.translatesAutoresizingMaskIntoConstraints = NO;
-    UISwitch *sw = [UISwitch new];
-    sw.tag = YTSettingsSwitchTag;
-    sw.on = YTPersistedOn();
-    sw.translatesAutoresizingMaskIntoConstraints = NO;
-    [sw addTarget:yt_switchHandler action:@selector(switchChanged:)
-        forControlEvents:UIControlEventValueChanged];
-    [bar addSubview:label];
-    [bar addSubview:sw];
-    [top.view addSubview:bar];
-    [NSLayoutConstraint activateConstraints:@[
-        [bar.leadingAnchor constraintEqualToAnchor:top.view.leadingAnchor],
-        [bar.trailingAnchor constraintEqualToAnchor:top.view.trailingAnchor],
-        [bar.bottomAnchor constraintEqualToAnchor:top.view.safeAreaLayoutGuide.bottomAnchor],
-        [bar.heightAnchor constraintEqualToConstant:52],
-        [label.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor constant:16],
-        [label.centerYAnchor constraintEqualToAnchor:bar.centerYAnchor],
-        [sw.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor constant:-16],
-        [sw.centerYAnchor constraintEqualToAnchor:bar.centerYAnchor],
-    ]];
+    %orig;
 }
+
+%end
+
+%hook YTAppSettingsPresentationData
+
++ (NSArray<NSNumber *> *)settingsCategoryOrder {
+    NSArray<NSNumber *> *order = %orig;
+    if ([order containsObject:@(YTEDSection)]) return order;
+    NSUInteger insertIndex = [order indexOfObject:@(1)];
+    if (insertIndex == NSNotFound) return order;
+    NSMutableArray<NSNumber *> *mutableOrder = order.mutableCopy;
+    [mutableOrder insertObject:@(YTEDSection) atIndex:insertIndex + 1];
+    return mutableOrder.copy;
+}
+
+%end
+
+%hook YTSettingsGroupData
+
+- (NSArray<NSNumber *> *)orderedCategoriesForGroupType:(NSUInteger)type {
+    NSArray<NSNumber *> *orig = %orig;
+    if (type != (NSUInteger)YTEDTweaksGroup) return orig;
+    if ([orig containsObject:@(YTEDSection)]) return orig;
+    NSMutableArray<NSNumber *> *mutableCategories = orig.mutableCopy;
+    [mutableCategories addObject:@(YTEDSection)];
+    return mutableCategories.copy;
+}
+
+- (NSArray<NSNumber *> *)orderedCategories {
+    NSArray<NSNumber *> *orig = %orig;
+    if ([orig containsObject:@(YTEDSection)]) return orig;
+    if (self.type == (NSUInteger)YTEDTweaksGroup) {
+        NSMutableArray<NSNumber *> *mutableCategories = orig.mutableCopy;
+        [mutableCategories addObject:@(YTEDSection)];
+        return mutableCategories.copy;
+    }
+    // Fallback for installs without YouGroupSettings, mirroring
+    // YouPiP: join the first group directly.
+    if (self.type == 1 &&
+        !class_getClassMethod(objc_getClass("YTSettingsGroupData"), @selector(tweaks))) {
+        NSMutableArray<NSNumber *> *mutableCategories = orig.mutableCopy;
+        [mutableCategories insertObject:@(YTEDSection) atIndex:0];
+        return mutableCategories.copy;
+    }
+    return orig;
+}
+
+%end
 
 #pragma mark - watch
 
 static void YTWatchTick(void) {
-    YTAttachSettingsSwitchIfNeeded();
     UIScreen *external = YTExternalScreen();
     if (!external && yt_window && !yt_sceneHosted) YTClearWindow();
     if (!YTPersistedOn()) {
