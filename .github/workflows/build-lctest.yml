@@ -1,0 +1,46 @@
+name: Build LCTest IPA
+
+# Manual dispatch, or when the test app sources change.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'lc-test-build/**'
+      - '.github/workflows/build-lctest.yml'
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build with clang (unsigned)
+        run: |
+          set -e
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          echo "SDK: $SDK"
+          rm -rf LCTest.app
+          mkdir -p LCTest.app
+          clang -target arm64-apple-ios16.0 -isysroot "$SDK" \
+            -fobjc-arc -O2 \
+            -framework UIKit -framework Foundation -framework CoreGraphics \
+            -o LCTest.app/LCTest \
+            lc-test-build/main.m
+          cp lc-test-build/Info.plist LCTest.app/Info.plist
+          ls -la LCTest.app
+
+      - name: Package IPA
+        run: |
+          rm -rf Payload LCTest-unsigned.ipa
+          mkdir -p Payload
+          cp -R LCTest.app Payload/
+          zip -qry LCTest-unsigned.ipa Payload
+          unzip -l LCTest-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LCTest-unsigned-ipa
+          path: LCTest-unsigned.ipa
+          if-no-files-found: error
