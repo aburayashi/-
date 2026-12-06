@@ -440,7 +440,7 @@ static const NSInteger YTEDIconTypeTV = 473; // YT_TV, the monitor icon
 @property (nonatomic, readonly, assign) NSUInteger type;
 @end
 
-@interface YTSettingsSectionItemManager (YTExternalDisplay)
+@interface YTSettingsSectionItemManager : NSObject
 - (void)updateYTExternalDisplaySectionWithEntry:(id)entry;
 @end
 
