@@ -11,10 +11,10 @@
 // screen by a generic topmost-controller walk, and on a fresh install
 // it never appeared — worse, the feature defaulted to OFF whenever
 // the saved defaults key was absent, so deleting and reinstalling the
-// app silently killed the feature. The toggle is now a real row in
-// the settings list's "Tweaks" section, registered through the same
-// YTSettingsSectionItemManager mechanism every other tweak in the
-// uYouEnhanced IPA uses, and a missing defaults key now means ON.
+// app silently killed the feature. A missing defaults key now means
+// ON. (v0.17's Tweaks-section row registration crashed the app at
+// launch on device; v0.17.1 removes it as a stopgap — see the
+// settings-toggle pragma below.)
 //
 // Established facts:
 // - YouTube renders most videos into an AVSampleBufferDisplayLayer fed
@@ -390,147 +390,15 @@ static void YTReconcileRegistration(void) {
     if (host && host != yt_lastHost) YTRegisterOnHost(host);
 }
 
-#pragma mark - settings toggle (Tweaks section)
+#pragma mark - settings toggle
 
-// No floating button (the user found it in the way), and no pinned
-// bar either: the toggle is a real row in the settings list's
-// "Tweaks" section, registered through YouTube's own settings
-// machinery — the exact mechanism every other tweak in the
-// uYouEnhanced IPA (YouPiP, DontEatMyContent, YouSlider, ...) uses:
-//
-// - YTSettingsSectionItemManager builds each settings category when
-//   the settings screen asks for it via
-//   updateSectionForCategory:withEntry:. We hook that, and for our
-//   own category we hand the settings view controller a section with
-//   one switch item built by YTSettingsSectionItem's factory.
-// - The category has to be part of the settings category order
-//   (YTAppSettingsPresentationData) and of the "Tweaks" group's
-//   ordered categories (YTSettingsGroupData; the group itself is
-//   contributed by YouGroupSettings under group type 'psyt').
-//
-// The category id is a four-char code like the other tweaks use
-// ('ytic', 'ytsl', ...), which cannot collide with YouTube's own
-// small-integer categories or with the ids YouGroupSettings lists.
-static const NSInteger YTEDSection = 'yted';
-static const NSInteger YTEDTweaksGroup = 'psyt';
-static const NSInteger YTEDIconTypeTV = 473; // YT_TV, the monitor icon
-
-@class YTSettingsCell;
-
-@interface YTSettingsSectionItem : NSObject
-+ (instancetype)switchItemWithTitle:(NSString *)title titleDescription:(NSString *)titleDescription
-    accessibilityIdentifier:(NSString *)accessibilityIdentifier switchOn:(BOOL)switchOn
-    switchBlock:(BOOL (^)(YTSettingsCell *, BOOL))switchBlock settingItemId:(int)settingItemId;
-@end
-
-@interface YTIIcon : NSObject
-@property (nonatomic, assign) int iconType;
-@end
-
-@interface YTSettingsViewController : UIViewController
-- (void)setSectionItems:(NSMutableArray *)sectionItems forCategory:(NSInteger)category
-    title:(NSString *)title icon:(YTIIcon *)icon titleDescription:(NSString *)titleDescription
-    headerHidden:(BOOL)headerHidden;
-- (void)setSectionItems:(NSMutableArray *)sectionItems forCategory:(NSInteger)category
-    title:(NSString *)title titleDescription:(NSString *)titleDescription
-    headerHidden:(BOOL)headerHidden;
-@end
-
-@interface YTSettingsGroupData : NSObject
-@property (nonatomic, readonly, assign) NSUInteger type;
-@end
-
-@interface YTSettingsSectionItemManager : NSObject
-- (void)updateYTExternalDisplaySectionWithEntry:(id)entry;
-@end
-
-%hook YTSettingsSectionItemManager
-
-%new(v@:@)
-- (void)updateYTExternalDisplaySectionWithEntry:(id)entry {
-    YTSettingsViewController *delegate = nil;
-    @try { delegate = [self valueForKey:@"_dataDelegate"]; } @catch (id ex) {}
-    if (!delegate) return;
-    YTSettingsSectionItem *item = [%c(YTSettingsSectionItem)
-        switchItemWithTitle:@"外部ディスプレイ"
-        titleDescription:@"有線接続したモニターに、動画を全画面で映します"
-        accessibilityIdentifier:nil
-        switchOn:YTPersistedOn()
-        switchBlock:^BOOL(YTSettingsCell *cell, BOOL enabled) {
-            [[NSUserDefaults standardUserDefaults] setBool:enabled
-                forKey:@"yt.externalDisplay.enabled"];
-            yt_sceneWaitTicks = 0;
-            YTReconcileRegistration();
-            return YES;
-        }
-        settingItemId:0];
-    NSMutableArray *sectionItems = [NSMutableArray arrayWithObject:item];
-    if ([delegate respondsToSelector:@selector(setSectionItems:forCategory:title:icon:titleDescription:headerHidden:)]) {
-        YTIIcon *icon = [%c(YTIIcon) new];
-        icon.iconType = (int)YTEDIconTypeTV;
-        [delegate setSectionItems:sectionItems forCategory:YTEDSection
-            title:@"External Display" icon:icon titleDescription:nil headerHidden:NO];
-    } else if ([delegate respondsToSelector:@selector(setSectionItems:forCategory:title:titleDescription:headerHidden:)]) {
-        [delegate setSectionItems:sectionItems forCategory:YTEDSection
-            title:@"External Display" titleDescription:nil headerHidden:NO];
-    }
-}
-
-- (void)updateSectionForCategory:(NSUInteger)category withEntry:(id)entry {
-    if (category == (NSUInteger)YTEDSection) {
-        [self updateYTExternalDisplaySectionWithEntry:entry];
-        return;
-    }
-    %orig;
-}
-
-%end
-
-%hook YTAppSettingsPresentationData
-
-+ (NSArray<NSNumber *> *)settingsCategoryOrder {
-    NSArray<NSNumber *> *order = %orig;
-    if ([order containsObject:@(YTEDSection)]) return order;
-    NSUInteger insertIndex = [order indexOfObject:@(1)];
-    if (insertIndex == NSNotFound) return order;
-    NSMutableArray<NSNumber *> *mutableOrder = order.mutableCopy;
-    [mutableOrder insertObject:@(YTEDSection) atIndex:insertIndex + 1];
-    return mutableOrder.copy;
-}
-
-%end
-
-%hook YTSettingsGroupData
-
-- (NSArray<NSNumber *> *)orderedCategoriesForGroupType:(NSUInteger)type {
-    NSArray<NSNumber *> *orig = %orig;
-    if (type != (NSUInteger)YTEDTweaksGroup) return orig;
-    if ([orig containsObject:@(YTEDSection)]) return orig;
-    NSMutableArray<NSNumber *> *mutableCategories = orig.mutableCopy;
-    [mutableCategories addObject:@(YTEDSection)];
-    return mutableCategories.copy;
-}
-
-- (NSArray<NSNumber *> *)orderedCategories {
-    NSArray<NSNumber *> *orig = %orig;
-    if ([orig containsObject:@(YTEDSection)]) return orig;
-    if (self.type == (NSUInteger)YTEDTweaksGroup) {
-        NSMutableArray<NSNumber *> *mutableCategories = orig.mutableCopy;
-        [mutableCategories addObject:@(YTEDSection)];
-        return mutableCategories.copy;
-    }
-    // Fallback for installs without YouGroupSettings, mirroring
-    // YouPiP: join the first group directly.
-    if (self.type == 1 &&
-        !class_getClassMethod(objc_getClass("YTSettingsGroupData"), @selector(tweaks))) {
-        NSMutableArray<NSNumber *> *mutableCategories = orig.mutableCopy;
-        [mutableCategories insertObject:@(YTEDSection) atIndex:0];
-        return mutableCategories.copy;
-    }
-    return orig;
-}
-
-%end
+// v0.17.1 STOPGAP: the v0.17 Tweaks-section registration (hooks on
+// YTSettingsSectionItemManager / YTAppSettingsPresentationData /
+// YTSettingsGroupData) made the app crash instantly on launch on the
+// user's device, so it is removed in this build. The feature simply
+// defaults to ON (absent defaults key = ON, see YTPersistedOn) until
+// the registration can be restored in a form that is safe at load
+// time. The video-hosting core below is untouched.
 
 #pragma mark - watch
 
