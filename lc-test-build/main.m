@@ -8,7 +8,7 @@
 // External side: when a second UIScreen appears, a UIWindow is placed
 // on it showing a bright green "EXTERNAL OK" screen.
 
-#import <UIKit/UIKit/UIKit.h>
+#import <UIKit/UIKit.h>
 
 static NSString *LCTimestamp(void) {
     static NSDateFormatter *fmt = nil;
